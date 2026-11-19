@@ -39,6 +39,22 @@ namespace Framework.Tests
         }
 
         [Test]
+        public void 正式构建缺少渠道_初始化失败且无模拟能力()
+        {
+            var sdk = new SdkManager(allowMock: false);
+            Assert.AreEqual(SdkErrorCode.NotInitialized, Wait(sdk.InitializeAsync()).Code);
+            Assert.IsFalse(sdk.SupportsPurchase);
+            Assert.IsNull(sdk.Compliance);
+            Assert.Throws<System.InvalidOperationException>(() => sdk.RegisterProvider(new MockSdkProvider()));
+            sdk.RegisterProvider(new FakeChannelProvider());
+            Assert.AreEqual(SdkErrorCode.NotSupported, Wait(sdk.InitializeAsync(SdkCapabilities.Purchase)).Code);
+            Assert.IsFalse(sdk.IsInitialized);
+            Assert.IsTrue(Wait(sdk.InitializeAsync(SdkCapabilities.Account)).Success);
+            Assert.IsFalse(sdk.SupportsPurchase);
+            sdk.OnShutdown();
+        }
+
+        [Test]
         public void 注册渠道后_以注册实现为准()
         {
             _sdk.RegisterProvider(new FakeChannelProvider());

@@ -76,17 +76,12 @@ if (-not (Test-Path $relPath)) {
 else {
     $rel = [IO.File]::ReadAllText($relPath)
 
-    if ($rel -notmatch "-uploadRoot") {
-        Add-Violation "W4" "release.yml 未向 ReleaseBatchEntry 传 -uploadRoot，部署目标注入链断裂。"
+    $driver = [IO.File]::ReadAllText((Join-Path $root "Tools/ci/run-release.py"))
+    foreach ($required in @("self-hosted", "frameworkbase-release", "run-release.py", "RELEASE_UPLOAD_ROOT", "RELEASE_PUBLIC_KEY_PEM")) {
+        if (!$rel.Contains($required)) { Add-Violation "W4" "release.yml 缺少 $required" }
     }
-    if ($rel -notmatch "-releaseMode") {
-        Add-Violation "W4" "release.yml 未传 -releaseMode，BuildOnly/Publish 模式区分失效。"
-    }
-    if ($rel -notmatch "RELEASE_E_STORE_NOT_CONFIGURED") {
-        Add-Violation "W5" "release.yml 缺少部署目标闸门（RELEASE_E_STORE_NOT_CONFIGURED）——Publish 空目标会静默跳过部署。"
-    }
-    if ($rel -notmatch "RELEASE_E_SIGNING_KEY_MISSING") {
-        Add-Violation "W5" "release.yml 缺少签名私钥闸门（RELEASE_E_SIGNING_KEY_MISSING）。"
+    foreach ($required in @("-releaseMode", "-uploadRoot", "verify_origin", "verify_public_release", "RELEASE_E_SIGNING_KEY_MISSING")) {
+        if (!$driver.Contains($required)) { Add-Violation "W5" "发布入口缺少 $required" }
     }
 }
 
@@ -139,5 +134,5 @@ if ($violations.Count -gt 0) {
     exit 1
 }
 
-Write-Host "[WorkflowGate] PASS —— W1..W6 全部通过。"
+Write-Host "[WorkflowGate] PASS —— W1..W7 全部通过。"
 exit 0

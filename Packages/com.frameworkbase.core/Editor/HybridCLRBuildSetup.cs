@@ -44,7 +44,10 @@ namespace Framework.Editor
         {
             try
             {
-                EnsureInstalledAndGenerated();
+                EnsureInstalled();
+                Debug.Log("[HybridCLRSetup] 执行 PrebuildCommand.GenerateAll（link.xml / 方法桥 / AOT 泛型引用）……");
+                PrebuildCommand.GenerateAll();
+                Debug.Log("[HybridCLRSetup] GenerateAll 完成，HybridCLR 构建前置准备就绪。");
             }
             catch (BuildFailedException)
             {
@@ -57,8 +60,8 @@ namespace Framework.Editor
             }
         }
 
-        /// <summary>幂等地安装本地 il2cpp（缺失才装）并生成构建期依赖；失败抛 <see cref="BuildFailedException"/>。</summary>
-        private static void EnsureInstalledAndGenerated()
+        /// <summary>幂等地安装本地 il2cpp（缺失才装）；失败抛 <see cref="BuildFailedException"/>。</summary>
+        internal static void EnsureInstalled()
         {
             var controller = new InstallerController();
 
@@ -75,10 +78,6 @@ namespace Framework.Editor
                     throw new BuildFailedException("HybridCLR 安装流程结束后仍未就绪（LocalIl2CppData/libil2cpp/hybridclr 缺失），请检查源仓库克隆日志。");
                 Debug.Log("[HybridCLRSetup] 本地 il2cpp 安装完成。");
             }
-
-            Debug.Log("[HybridCLRSetup] 执行 PrebuildCommand.GenerateAll（link.xml / 方法桥 / AOT 泛型引用）……");
-            PrebuildCommand.GenerateAll();
-            Debug.Log("[HybridCLRSetup] GenerateAll 完成，HybridCLR 构建前置准备就绪。");
         }
     }
 }

@@ -1,5 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Framework.Core;
+using Framework.HotUpdate;
+using UnityEngine.AddressableAssets.ResourceLocators;
 using System.Threading;
 using UnityEngine;
 using UnityEngine.AddressableAssets;
@@ -29,9 +34,105 @@ namespace Framework
         public async UniTask InitializeAsync()
         {
             GameLog.Log("[ResourceManager] 初始化 Addressables...");
-            var handle = Addressables.InitializeAsync();
-            await handle.Task;
+            var handle = Addressables.InitializeAsync(false);
+            try
+            {
+                _baseLocator = await handle.Task;
+                if (_baseLocator == null)
+                    throw new IOException("Addressables 初始化未返回资源目录。");
+            }
+            finally { Addressables.Release(handle); }
+
+            if (File.Exists(CatalogProofPath))
+            {
+                var proof = JsonUtility.FromJson<SlotSignatureProof>(File.ReadAllText(CatalogProofPath));
+                UpdateInfo signed = ReadCatalogProof(proof);
+                // 跨整包升级使用新包的内置目录。
+                if (signed.AppVersion == Application.version)
+                    await ActivateReleaseCatalogAsync(signed.ResourceCatalog, default);
+            }
             GameLog.Log("[ResourceManager] Addressables 初始化完成");
+        }
+
+        private IResourceLocator _baseLocator;
+        private IResourceLocator _releaseLocator;
+        private static string CatalogDirectory
+        {
+            get
+            {
+                var config = AppConfig.Load();
+                var scope = Hash128.Compute($"{Application.version}|{config?.AppEnv}|{config?.AppChannel}|{config?.UpdateServerUrl}");
+                return Path.Combine(Application.persistentDataPath, "com.unity.addressables", "framework-release", scope.ToString());
+            }
+        }
+        private static string CatalogProofPath => Path.Combine(CatalogDirectory, "manifest-proof.json");
+
+        private static UpdateInfo ReadCatalogProof(SlotSignatureProof proof)
+        {
+            var config = AppConfig.Load();
+            if (proof == null || !proof.IsComplete || config == null)
+                throw new InvalidDataException("资源 Catalog 缺少已签名清单。");
+            string key = UpdateSecurity.ResolvePublicKey(proof.KeyId, config.UpdateManifestPublicKey, config.UpdateManifestPublicKeys);
+            if (!UpdateSecurity.VerifyManifestSignature(Encoding.UTF8.GetBytes(proof.ManifestJson), proof.Signature, key))
+                throw new InvalidDataException("资源 Catalog 清单验签失败。");
+            var signed = JsonUtility.FromJson<UpdateInfo>(proof.ManifestJson);
+            string channel = string.IsNullOrWhiteSpace(config.AppChannel) ? "default" : config.AppChannel.Trim();
+            if (signed == null || signed.KeyId != proof.KeyId || signed.Channel != channel ||
+                signed.Platform != UpdateSecurity.GetRuntimePlatformId() ||
+                !UpdateSecurity.ValidateResourceCatalogFile(signed.ResourceCatalog, out _))
+                throw new InvalidDataException("资源 Catalog 清单无效。");
+            return signed;
+        }
+
+        private async UniTask<CatalogUpdateResult> InstallReleaseCatalogAsync(ResourceCatalogFile catalog, CancellationToken token)
+        {
+            try
+            {
+                var proof = GameEntry.HotUpdate.VerifiedManifestProof;
+                var signed = ReadCatalogProof(proof);
+                if (signed.ResourceCatalog.SHA256 != catalog.SHA256 || signed.ResourceCatalog.RelativePath != catalog.RelativePath)
+                    throw new InvalidDataException("资源 Catalog 与当前签名清单不符。");
+
+                byte[] bytes = await new AddressablesCatalogService().DownloadRemoteCatalogBytesAsync(
+                    GameEntry.HotUpdate.VerifiedManifestEndpoint.BuildUrl(catalog.RelativePath), token);
+                if (!ResourceCatalogVerifier.Verify(bytes, catalog, out string reason))
+                    throw new InvalidDataException(reason);
+                Directory.CreateDirectory(CatalogDirectory);
+                File.WriteAllBytes(Path.Combine(CatalogDirectory, catalog.SHA256 + ".json"), bytes);
+                await ActivateReleaseCatalogAsync(catalog, token);
+                File.WriteAllText(CatalogProofPath, JsonUtility.ToJson(proof));
+                foreach (var path in Directory.GetFiles(CatalogDirectory, "*.json"))
+                    if (path != CatalogProofPath && Path.GetFileName(path) != catalog.SHA256 + ".json")
+                        File.Delete(path);
+                return CatalogUpdateResult.Updated(1);
+            }
+            catch (OperationCanceledException)
+            {
+                return CatalogUpdateResult.Failed(CatalogUpdateStatus.Canceled, CatalogUpdateErrorCodes.Canceled, "Catalog 下载取消");
+            }
+            catch (Exception e)
+            {
+                return CatalogUpdateResult.Failed(CatalogUpdateStatus.IntegrityFailed, CatalogUpdateErrorCodes.IntegrityFailed, e.Message);
+            }
+        }
+
+        private async UniTask ActivateReleaseCatalogAsync(ResourceCatalogFile catalog, CancellationToken token)
+        {
+            string path = Path.Combine(CatalogDirectory, catalog.SHA256 + ".json");
+            if (!ResourceCatalogVerifier.Verify(File.ReadAllBytes(path), catalog, out string reason))
+                throw new InvalidDataException(reason);
+            token.ThrowIfCancellationRequested();
+            var handle = Addressables.LoadContentCatalogAsync(path, false);
+            try
+            {
+                var locator = await handle.Task;
+                if (handle.Status != AsyncOperationStatus.Succeeded || locator == null)
+                    throw new IOException("Addressables 加载已验签 Catalog 失败。", handle.OperationException);
+                if (_releaseLocator != null && _releaseLocator != locator) Addressables.RemoveResourceLocator(_releaseLocator);
+                if (_baseLocator != null && _baseLocator != locator) Addressables.RemoveResourceLocator(_baseLocator);
+                _releaseLocator = locator;
+            }
+            finally { Addressables.Release(handle); }
         }
 
         // Catalog 检查/更新编排：底层能力经 IAddressablesCatalogService 适配，失败路径可在 EditMode 注入复现。
@@ -58,7 +159,9 @@ namespace Framework
             HotUpdate.ResourceCatalogFile expectedCatalog = null)
         {
             GameLog.Log("[ResourceManager] 检查 Catalog 更新...");
-            CatalogUpdateResult result = await CatalogFlow.CheckAndUpdateAsync(cancellationToken, expectedCatalog);
+            CatalogUpdateResult result = string.IsNullOrEmpty(expectedCatalog?.RelativePath)
+                ? await CatalogFlow.CheckAndUpdateAsync(cancellationToken, expectedCatalog)
+                : await InstallReleaseCatalogAsync(expectedCatalog, cancellationToken);
             if (result.Status == CatalogUpdateStatus.UpToDate)
             {
                 GameLog.Log("[ResourceManager] Catalog 已是最新（Editor Play Mode 下属正常，" +

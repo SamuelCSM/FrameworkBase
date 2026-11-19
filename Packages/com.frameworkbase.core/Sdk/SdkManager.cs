@@ -4,6 +4,13 @@ using Framework.Core;
 
 namespace Framework.Sdk
 {
+    [Flags]
+    public enum SdkCapabilities
+    {
+        None = 0, Account = 1, Purchase = 2, Push = 4, Privacy = 8,
+        Ad = 16, Compliance = 32, Share = 64
+    }
+
     /// <summary>
     /// 平台 SDK 管理器：渠道实现的注册点与业务访问入口。
     ///
@@ -17,11 +24,19 @@ namespace Framework.Sdk
     /// var login = await GameEntry.Sdk.Account.LoginAsync();
     /// </code>
     ///
-    /// 未注册任何渠道时兜底 <see cref="MockSdkProvider"/>（开发期即插即用；
-    /// 正式包走到 Mock 会有醒目告警日志）。框架主干不含任何渠道厂商代码。
+    /// 开发构建允许 Mock；正式构建要求组合根注册真实渠道。框架主干不含任何渠道厂商代码。
     /// </summary>
     public class SdkManager : FrameworkComponent<SdkManager>
     {
+        private readonly bool _allowMock;
+        public SdkManager()
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            : this(true) { }
+#else
+            : this(false) { }
+#endif
+
+        internal SdkManager(bool allowMock) => _allowMock = allowMock;
         private ISdkProvider _provider;
         private bool _initialized;
         private bool _sessionInvalidatedHooked;
@@ -32,40 +47,40 @@ namespace Framework.Sdk
         /// </summary>
         public event Action<string> OnSessionInvalidated;
 
-        /// <summary>当前渠道名（未注册时为 mock）。</summary>
-        public string ChannelName => ProviderOrMock().ChannelName;
+        /// <summary>当前渠道名；正式构建未注册时为空。</summary>
+        public string ChannelName => CurrentProvider()?.ChannelName ?? string.Empty;
 
         /// <summary>SDK 是否已完成初始化。</summary>
         public bool IsInitialized => _initialized;
 
         /// <summary>账号能力；当前渠道不支持时为 null（用前判空或查 <see cref="SupportsAccount"/>）。</summary>
-        public ISdkAccountService Account => ProviderOrMock().Account;
+        public ISdkAccountService Account => CurrentProvider()?.Account;
 
         /// <summary>支付能力；当前渠道不支持时为 null。</summary>
-        public ISdkPurchaseService Purchase => ProviderOrMock().Purchase;
+        public ISdkPurchaseService Purchase => CurrentProvider()?.Purchase;
 
         /// <summary>推送能力；当前渠道不支持时为 null。</summary>
-        public ISdkPushService Push => ProviderOrMock().Push;
+        public ISdkPushService Push => CurrentProvider()?.Push;
 
         /// <summary>隐私合规能力；当前渠道不支持时为 null。</summary>
-        public ISdkPrivacyService Privacy => ProviderOrMock().Privacy;
+        public ISdkPrivacyService Privacy => CurrentProvider()?.Privacy;
 
         /// <summary>广告能力（激励视频 / 插屏）；当前渠道不支持时为 null。</summary>
-        public ISdkAdService Ad => ProviderOrMock().Ad;
+        public ISdkAdService Ad => CurrentProvider()?.Ad;
 
         /// <summary>合规能力（实名 + 防沉迷）；当前渠道不支持时为 null。</summary>
-        public ISdkComplianceService Compliance => ProviderOrMock().Compliance;
+        public ISdkComplianceService Compliance => CurrentProvider()?.Compliance;
 
         /// <summary>分享能力；当前渠道不支持时为 null。</summary>
-        public ISdkShareService Share => ProviderOrMock().Share;
+        public ISdkShareService Share => CurrentProvider()?.Share;
 
-        public bool SupportsAccount    => ProviderOrMock().Account    != null;
-        public bool SupportsPurchase   => ProviderOrMock().Purchase   != null;
-        public bool SupportsPush       => ProviderOrMock().Push       != null;
-        public bool SupportsPrivacy    => ProviderOrMock().Privacy    != null;
-        public bool SupportsAd         => ProviderOrMock().Ad         != null;
-        public bool SupportsCompliance => ProviderOrMock().Compliance != null;
-        public bool SupportsShare      => ProviderOrMock().Share      != null;
+        public bool SupportsAccount    => CurrentProvider()?.Account    != null;
+        public bool SupportsPurchase   => CurrentProvider()?.Purchase   != null;
+        public bool SupportsPush       => CurrentProvider()?.Push       != null;
+        public bool SupportsPrivacy    => CurrentProvider()?.Privacy    != null;
+        public bool SupportsAd         => CurrentProvider()?.Ad         != null;
+        public bool SupportsCompliance => CurrentProvider()?.Compliance != null;
+        public bool SupportsShare      => CurrentProvider()?.Share      != null;
 
         /// <summary>
         /// 注册渠道实现。必须在 <see cref="InitializeAsync"/> 之前调用；
@@ -78,6 +93,9 @@ namespace Framework.Sdk
                 GameLog.Error("[SdkManager] RegisterProvider 传入 null，忽略");
                 return;
             }
+
+            if (!_allowMock && provider is MockSdkProvider)
+                throw new InvalidOperationException("正式构建禁止注册 Mock 渠道。");
 
             if (_initialized)
             {
@@ -94,14 +112,31 @@ namespace Framework.Sdk
 
         /// <summary>
         /// 初始化当前渠道 SDK。可安全重入（已初始化直接返回成功）。
-        /// 未注册渠道时落到 Mock 并按构建类型告警。
+        /// 正式构建缺少渠道时返回初始化失败。
         /// </summary>
-        public async UniTask<SdkResult> InitializeAsync()
-        {
-            if (_initialized)
-                return SdkResult.Ok();
+        public UniTask<SdkResult> InitializeAsync() => InitializeAsync(SdkCapabilities.None);
 
-            ISdkProvider provider = ProviderOrMock();
+        /// <summary>渠道组合根在这里声明该产品上线所需的服务。</summary>
+        public async UniTask<SdkResult> InitializeAsync(SdkCapabilities required)
+        {
+
+            ISdkProvider provider = CurrentProvider();
+            if (provider == null)
+                return SdkResult.Fail(SdkErrorCode.NotInitialized, "正式构建缺少真实渠道实现。");
+            if (required != SdkCapabilities.None)
+            {
+                SdkCapabilities available = SdkCapabilities.None;
+                if (provider.Account != null) available |= SdkCapabilities.Account;
+                if (provider.Purchase != null) available |= SdkCapabilities.Purchase;
+                if (provider.Push != null) available |= SdkCapabilities.Push;
+                if (provider.Privacy != null) available |= SdkCapabilities.Privacy;
+                if (provider.Ad != null) available |= SdkCapabilities.Ad;
+                if (provider.Compliance != null) available |= SdkCapabilities.Compliance;
+                if (provider.Share != null) available |= SdkCapabilities.Share;
+                if ((available & required) != required)
+                    return SdkResult.Fail(SdkErrorCode.NotSupported, $"渠道缺少必需能力：{required & ~available}");
+            }
+            if (_initialized) return SdkResult.Ok();
             SdkResult result = await provider.InitializeAsync();
             _initialized = result.Success;
 
@@ -142,17 +177,10 @@ namespace Framework.Sdk
             OnSessionInvalidated?.Invoke(reason ?? string.Empty);
         }
 
-        /// <summary>取当前渠道实现；未注册时惰性创建 Mock 兜底（正式包告警）。</summary>
-        private ISdkProvider ProviderOrMock()
+        private ISdkProvider CurrentProvider()
         {
-            if (_provider != null)
-                return _provider;
-
-#if !UNITY_EDITOR && !DEVELOPMENT_BUILD
-            // 正式包走到 Mock 说明组合根漏注册渠道 —— 支付/登录都会是假实现，必须醒目暴露。
-            GameLog.Error("[SdkManager] 正式构建未注册任何渠道实现，已兜底 Mock（登录/支付均为假实现，禁止上线）");
-#endif
-            _provider = new MockSdkProvider();
+            if (_provider == null && _allowMock)
+                _provider = new MockSdkProvider();
             return _provider;
         }
     }

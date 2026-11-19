@@ -16,7 +16,10 @@ namespace Framework.Editor.Release
         /// <param name="hasUsablePrivateKey">发布机当前是否已登记可用的签名私钥（<see cref="UpdateManifestSigner.HasUsablePrivateKey"/>）。</param>
         /// <param name="report">校验报告（多行），无论通过与否都会填充。</param>
         /// <returns>无阻断项返回 true。</returns>
-        public static bool Validate(ReleaseProfile profile, bool hasUsablePrivateKey, out string report)
+        public static bool Validate(ReleaseProfile profile, bool hasUsablePrivateKey, out string report) =>
+            Validate(profile, hasUsablePrivateKey, out report, true);
+
+        internal static bool Validate(ReleaseProfile profile, bool hasUsablePrivateKey, out string report, bool requireStore)
         {
             var issues = new List<string>();
             var notes = new List<string>();
@@ -46,7 +49,7 @@ namespace Framework.Editor.Release
                     issues.Add($"环境 {profile.Name} 要求 HTTPS，但 BaseUrl 非 https：{profile.BaseUrl}");
             }
 
-            if (!profile.AllowPlayerPrefsOverride && string.IsNullOrWhiteSpace(profile.UploadRoot))
+            if (requireStore && !profile.AllowPlayerPrefsOverride && string.IsNullOrWhiteSpace(profile.UploadRoot))
                 issues.Add($"环境 {profile.Name} 必须通过发布机配置或 -uploadRoot 提供部署目标根目录。");
             if (!profile.AllowPlayerPrefsOverride &&
                 !string.IsNullOrWhiteSpace(profile.BaseUrl) &&

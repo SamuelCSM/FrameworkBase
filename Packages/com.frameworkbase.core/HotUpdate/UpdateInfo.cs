@@ -164,6 +164,9 @@ namespace Framework.HotUpdate
     [Serializable]
     public class ResourceCatalogFile
     {
+        /// <summary>相对渠道根的不可变 Catalog 路径。历史清单为空。</summary>
+        public string RelativePath;
+
         /// <summary>
         /// 远程 Catalog 的叶子文件名（相对 Addressables 远程加载根），例如 catalog_2026....json；
         /// 不得包含相对路径或绝对路径。

@@ -172,7 +172,7 @@ namespace Framework.Editor
                 new GUIContent("整包下载链接", "应用商店/安装包地址，写入 version.json 的 UpdateUrl，旧包强更弹窗据此跳转；可空"),
                 _fullPackageUpdateUrl);
             _writeFullUpdateVersion = EditorGUILayout.Toggle("写入整包 version.json", _writeFullUpdateVersion);
-            _requireHealthyLaunchTelemetry = EditorGUILayout.Toggle("要求最近启动埋点通过", _requireHealthyLaunchTelemetry);
+            _requireHealthyLaunchTelemetry = EditorGUILayout.Toggle("运行候选 Player 启动冒烟", _requireHealthyLaunchTelemetry);
 
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField("Excel 源目录", GUILayout.Width(90));
@@ -210,7 +210,7 @@ namespace Framework.Editor
                 "通常建议开启。仅在你需要连续打多个 FullPackageLocal 包、且不希望每次 Build 后自动回切时关闭。",
                 MessageType.None);
             EditorGUILayout.HelpBox(
-                "“要求最近启动埋点通过”开启时：若 launch_metrics_last.json 不存在或最近一次启动失败，将阻断一键整包流程。",
+                "“运行候选 Player 启动冒烟”开启时：构建后验证该 Player 的启动结果；部署到正式环境时必跑。",
                 MessageType.None);
 
             EditorGUILayout.BeginHorizontal();
@@ -359,6 +359,8 @@ namespace Framework.Editor
             var steps = BuildCommonSteps(requireBuildOutputPath: true);
             steps.Add(new FullPackageReleaseSteps.BuildPlayer());
             steps.Add(new ReleasePublishingSteps.StageFullPackageArtifact());
+            if (ctx.RequireHealthyTelemetry || ReleaseProfileStore.ActiveEnv == "prod" || ReleaseProfileStore.ActiveEnv == "staging")
+                steps.Add(new FullPackageReleaseSteps.SmokeBuiltPlayer());
             steps.Add(new ReleasePublishingSteps.WriteReleaseLedger());
             steps.Add(new ReleasePublishingSteps.AtomicPublishArtifacts());
             steps.Add(new ReleasePublishingSteps.VerifyPublishedArtifacts());

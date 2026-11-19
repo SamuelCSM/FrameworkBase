@@ -82,6 +82,9 @@ namespace Framework.Core
         {
             run.Success = success;
             run.EndReason = endReason;
+            // 发布烟测按 Build GUID 和本次启动的最终结果识别候选 Player。
+            // banned-api-allow: raw-debug-log 候选包的启动结果必须在关闭业务日志时仍送达设备控制台。
+            Debug.Log($"FRAMEWORKBASE_LAUNCH {Application.buildGUID} {run.RunId} {endReason} {success}");
 
             Telemetry.CrashReporter.LeaveBreadcrumb($"launch:end success={success} reason={endReason}");
 

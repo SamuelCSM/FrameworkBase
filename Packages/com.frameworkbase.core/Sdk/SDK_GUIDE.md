@@ -14,7 +14,7 @@
 ## 业务侧用法
 
 ```csharp
-// 1. 组合根注册渠道（不注册则自动 Mock 兜底，正式包会打 Error 醒目暴露）
+// 1. 组合根注册渠道（正式包必须注册真实实现；Editor 和 Development Build 可使用 Mock）
 GameEntry.Sdk.RegisterProvider(new TapTapSdkProvider());   // 来自渠道扩展包
 await GameEntry.Sdk.InitializeAsync();
 

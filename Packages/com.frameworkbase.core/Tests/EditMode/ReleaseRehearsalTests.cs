@@ -55,6 +55,9 @@ namespace Framework.Tests
         private string _signatureBase64;
         private UpdateInfo _server;
         private string _slotRoot;
+        private AppConfigAsset _appConfig;
+        private UpdateManifestPublicKeyEntry[] _savedKeys;
+        private SlotSignatureProof _proof;
 
         [SetUp]
         public void SetUp()
@@ -86,6 +89,14 @@ namespace Framework.Tests
             _server = JsonUtility.FromJson<UpdateInfo>(System.Text.Encoding.UTF8.GetString(_manifestBytes));
             Assert.IsNotNull(_server, "已发布清单无法按客户端方式反序列化。");
 
+            _appConfig = AppConfig.Load();
+            _savedKeys = _appConfig.UpdateManifestPublicKeys;
+            _appConfig.UpdateManifestPublicKeys = new[]
+            {
+                new UpdateManifestPublicKeyEntry { KeyId = _config.KeyId, PublicKeyXml = _config.PublicKeyXml }
+            };
+            _proof = new SlotSignatureProof { KeyId = _config.KeyId, ManifestJson = System.Text.Encoding.UTF8.GetString(_manifestBytes),
+                Signature = _signatureBase64 };
             _slotRoot = Path.Combine(Path.GetTempPath(), "FrameworkBase-Rehearsal", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_slotRoot);
             HotUpdateSlotManager.TestRootDirectoryOverride = _slotRoot;
@@ -96,6 +107,8 @@ namespace Framework.Tests
         [TearDown]
         public void TearDown()
         {
+            if (_appConfig != null) _appConfig.UpdateManifestPublicKeys = _savedKeys;
+            _appConfig = null;
             HotUpdateSlotManager.ResetStateForTests();
             HotUpdateSlotManager.TestRootDirectoryOverride = null;
             if (!string.IsNullOrEmpty(_slotRoot) && Directory.Exists(_slotRoot))
@@ -212,6 +225,18 @@ namespace Framework.Tests
                 "晋级正本清单验签失败。");
             var promoted = JsonUtility.FromJson<UpdateInfo>(System.Text.Encoding.UTF8.GetString(manifestBytes));
             Assert.AreEqual(_config.PromotedKeyId, promoted.KeyId);
+            var catalog = promoted.ResourceCatalog;
+            Assert.IsTrue(UpdateSecurity.ValidateResourceCatalogFile(catalog, out string catalogError), catalogError);
+            string catalogPath = Path.Combine(qaRoot, catalog.RelativePath);
+            Assert.IsTrue(ResourceCatalogVerifier.Verify(File.ReadAllBytes(catalogPath), catalog, out catalogError), catalogError);
+            string sourcePrefix = _config.BaseUrl.TrimEnd('/') + "/" + _config.ChannelRelative + "/";
+            StringAssert.DoesNotContain(sourcePrefix, File.ReadAllText(catalogPath));
+            var bundles = Directory.GetFiles(Path.GetDirectoryName(catalogPath), "*.bundle", SearchOption.AllDirectories);
+            Assert.IsNotEmpty(bundles, "目标渠道缺少实际远程 Bundle");
+            var bundle = AssetBundle.LoadFromFile(bundles[0]);
+            Assert.IsNotNull(bundle);
+            try { Assert.IsNotEmpty(bundle.LoadAllAssets<TextAsset>(), "RefData Bundle 未载入配表资源"); }
+            finally { bundle.Unload(true); }
             Assert.AreEqual(_config.CodeVersion, promoted.CodeVersion, "晋级对象应为回滚后 dev 激活的 release。");
 
             Assert.IsTrue(Uri.TryCreate(_config.BaseUrl, UriKind.Absolute, out Uri baseUri));
@@ -257,7 +282,7 @@ namespace Framework.Tests
         public void 发布补丁_逐文件完整性校验并完成事务槽安装确认()
         {
             string staging = StageAllPatchesFromUploadRoot();
-            Assert.IsTrue(HotUpdateSlotManager.CommitStagingSlot(_server, staging, proof: null, out string error), error);
+            Assert.IsTrue(HotUpdateSlotManager.CommitStagingSlot(_server, staging, proof: _proof, out string error), error);
             HotUpdateSlotManager.ConfirmPendingSlot();
 
             Assert.IsTrue(HotUpdateSlotManager.TryGetActiveCodeVersion(out int activeCodeVersion));
@@ -285,7 +310,7 @@ namespace Framework.Tests
             StringAssert.Contains("不一致", verifyError);
 
             LogAssert.Expect(LogType.Error, new Regex(".*提交 staging 槽失败.*"));
-            Assert.IsFalse(HotUpdateSlotManager.CommitStagingSlot(_server, staging, proof: null, out string commitError),
+            Assert.IsFalse(HotUpdateSlotManager.CommitStagingSlot(_server, staging, proof: _proof, out string commitError),
                 "被篡改的补丁集竟然提交成功。");
         }
 
@@ -309,7 +334,7 @@ namespace Framework.Tests
         public void 故障注入_连续三次未确认启动_回退出厂基线()
         {
             string staging = StageAllPatchesFromUploadRoot();
-            Assert.IsTrue(HotUpdateSlotManager.CommitStagingSlot(_server, staging, proof: null, out string error), error);
+            Assert.IsTrue(HotUpdateSlotManager.CommitStagingSlot(_server, staging, proof: _proof, out string error), error);
             HotUpdateSlotManager.ConfirmPendingSlot();
 
             for (int attempt = 0; attempt < 3; attempt++)

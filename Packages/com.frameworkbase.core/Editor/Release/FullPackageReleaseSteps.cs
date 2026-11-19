@@ -26,10 +26,13 @@ namespace Framework.Editor.Release
         public string StreamingDbPath;
         public bool OverwriteTables = true;
         public bool EnableValidation = true;
-        /// <summary>要求最近一次启动埋点通过，否则阻断整包（可恢复失败除外）。</summary>
+        /// <summary>交互式构建是否验证本次候选 Player。正式发布始终验证。</summary>
         public bool RequireHealthyTelemetry = true;
         /// <summary>Player 输出路径；仅编排含 BuildPlayer 步骤时必填。</summary>
         public string BuildOutputPath;
+        internal string BuiltPlayerGuid;
+        internal string[] DesktopPlayerFiles;
+        internal string StagedPlayerPath;
 
         // ── 产出（步骤回写，供窗口写报告）────────────────────────────────────
         /// <summary>流程开始时的 Addressables Profile（补偿恢复与报告用）。</summary>
@@ -55,13 +58,10 @@ namespace Framework.Editor.Release
     public static class FullPackageReleaseSteps
     {
         /// <summary>首包启动依赖表（缺失阻断）。</summary>
-        internal static readonly string[] BootstrapRequiredTables = { "language", "loading_tips" };
-
-        private static string LaunchMetricPath =>
-            Path.Combine(Application.persistentDataPath, "launch_metrics_last.json");
+        internal static readonly string[] BootstrapRequiredTables = { ConfigShardCatalog.LanguageTableName };
 
         // ─────────────────────────────────────────────────────────────────────
-        /// <summary>整包输入校验：路径、Excel、IL2CPP 工具链、启动埋点门禁。</summary>
+        /// <summary>整包输入校验：路径、Excel 与 IL2CPP 工具链。</summary>
         public class ValidateFullPackageInputs : IReleaseStep
         {
             private readonly bool _requireBuildOutputPath;
@@ -72,7 +72,7 @@ namespace Framework.Editor.Release
             }
 
             public string Name => "ValidateFullPackageInputs";
-            public string Description => "校验整包输入（Excel/首包库/输出路径/IL2CPP 工具链/启动埋点门禁）";
+            public string Description => "校验整包输入（Excel/首包库/输出路径/IL2CPP 工具链）";
 
             public void Execute(ReleaseContext context)
             {
@@ -97,107 +97,12 @@ namespace Framework.Editor.Release
                     throw new Exception("请先设置 Build 输出路径（用于一键整包构建）。");
 
                 Il2CppToolchainValidator.ValidateForActiveBuildTarget();
-
-                ValidateLaunchTelemetry(ctx);
             }
 
             private static bool HasExcelFiles(string excelFolder)
             {
                 return Directory.GetFiles(excelFolder, "*.xlsx", SearchOption.AllDirectories)
                     .Any(f => !Path.GetFileName(f).StartsWith("~$", StringComparison.Ordinal));
-            }
-
-            private static void ValidateLaunchTelemetry(FullPackageReleaseContext ctx)
-            {
-                if (!File.Exists(LaunchMetricPath))
-                {
-                    string msg = "[Telemetry] 未找到 launch_metrics_last.json，建议先跑一次启动流程冒烟。";
-                    ctx.Log(msg);
-                    if (ctx.RequireHealthyTelemetry)
-                        throw new Exception(msg + "\n请先启动一次客户端并完成 LaunchFlow。");
-                    return;
-                }
-
-                LaunchRunMetricSnapshot metric;
-                try
-                {
-                    metric = JsonUtility.FromJson<LaunchRunMetricSnapshot>(File.ReadAllText(LaunchMetricPath));
-                }
-                catch (Exception ex)
-                {
-                    ctx.Log($"[Telemetry] 读取启动埋点失败: {ex.Message}");
-                    if (ctx.RequireHealthyTelemetry) throw;
-                    return;
-                }
-
-                if (metric == null)
-                {
-                    const string msg = "[Telemetry] launch_metrics_last.json 解析失败。";
-                    ctx.Log(msg);
-                    if (ctx.RequireHealthyTelemetry)
-                        throw new Exception(msg);
-                    return;
-                }
-
-                long totalMs = 0;
-                string failedPhase = string.Empty;
-                foreach (var phase in metric.Phases)
-                {
-                    totalMs += phase.DurationMs;
-                    if (!phase.Success && string.IsNullOrEmpty(failedPhase))
-                        failedPhase = string.IsNullOrEmpty(phase.DisplayName) ? phase.Phase : phase.DisplayName;
-                }
-
-                ctx.Log($"[Telemetry] 最近启动: success={metric.Success}, reason={metric.EndReason}, total={totalMs}ms");
-                if (!string.IsNullOrEmpty(failedPhase))
-                    ctx.Log($"[Telemetry] 失败阶段: {failedPhase}");
-                ctx.TelemetryEndReason = metric.EndReason ?? string.Empty;
-                ctx.TelemetrySuccess = metric.Success;
-
-                if (ctx.RequireHealthyTelemetry && !metric.Success)
-                {
-                    if (IsRecoverableFailure(metric.EndReason, failedPhase))
-                    {
-                        ctx.Log("[Telemetry] 最近一次失败属于旧整包缺热更程序集导致的可恢复失败，" +
-                                "本次将重新同步完整热更程序集后继续构建。");
-                        return;
-                    }
-
-                    throw new Exception(
-                        "[Telemetry] 最近一次启动埋点为失败，已阻断整包构建。\n" +
-                        $"reason={metric.EndReason}, failed_phase={failedPhase}");
-                }
-            }
-
-            /// <summary>最近一次启动失败是否可通过重新整包自愈。</summary>
-            private static bool IsRecoverableFailure(string endReason, string failedPhase)
-            {
-                if (string.Equals(endReason, TelemetryErrorCodes.Launch.HotUpdateAssemblyLoadFailed, StringComparison.Ordinal))
-                    return true;
-
-                return string.Equals(failedPhase, "step08_hotupdate_assembly_load", StringComparison.OrdinalIgnoreCase);
-            }
-
-            [Serializable]
-            private class LaunchPhaseMetricSnapshot
-            {
-                // 字段由 JsonUtility.FromJson 反射赋值，编译器无法静态识别，故局部关闭 CS0649 误报。
-#pragma warning disable CS0649
-                public string Phase;
-                public string DisplayName;
-                public bool Success;
-                public long DurationMs;
-#pragma warning restore CS0649
-            }
-
-            [Serializable]
-            private class LaunchRunMetricSnapshot
-            {
-#pragma warning disable CS0649
-                public bool Success;
-                public string EndReason;
-#pragma warning restore CS0649
-                public List<LaunchPhaseMetricSnapshot> Phases = new List<LaunchPhaseMetricSnapshot>();
             }
         }
 
@@ -262,6 +167,14 @@ namespace Framework.Editor.Release
                 File.WriteAllText(serverDataManifest, json, new System.Text.UTF8Encoding(false)); // 清单契约：无 BOM UTF-8（与热更清单同一规则）
                 if (!UpdateManifestSigner.SignManifestForPublish(serverDataManifest, ctx.Log, required: true))
                     throw new Exception($"清单签名失败（环境 {ctx.Profile?.Name} 要求签名），已中止发布");
+
+                if (!string.IsNullOrEmpty(ctx.ReleaseDirRelative))
+                {
+                    string versionDir = Path.Combine(ctx.ServerDataDir, ctx.ReleaseDirRelative);
+                    Directory.CreateDirectory(versionDir);
+                    File.Copy(serverDataManifest, Path.Combine(versionDir, "version.json"), true);
+                    File.Copy(serverDataManifest + ".sig", Path.Combine(versionDir, "version.json.sig"), true);
+                }
 
                 string streamingDir = Path.Combine(Application.dataPath, "StreamingAssets");
                 Directory.CreateDirectory(streamingDir);
@@ -388,8 +301,8 @@ namespace Framework.Editor.Release
                 if (string.IsNullOrEmpty(bootstrapPath))
                 {
                     throw new Exception(
-                        $"首包 config.db 缺少表：{string.Join(", ", missing)}。\n" +
-                        $"请在 Excel 目录放置含 language、loading_tips 工作表的「首包配表.xlsx」。");
+                        $"首包 RefData 缺少表：{string.Join(", ", missing)}。\n" +
+                        $"请检查 Excel 源目录中的启动表与导出分片。");
                 }
 
                 ctx.Log($"缺少首包表 {string.Join(", ", missing)}，从 {Path.GetFileName(bootstrapPath)} 按工作表名补导…");
@@ -423,6 +336,8 @@ namespace Framework.Editor.Release
                 var ctx = (FullPackageReleaseContext)context;
 
                 HotUpdatePublisher.SyncToStreamingAssetsForBuild(showDialog: false);
+                File.Copy(Path.Combine(ctx.ServerDataDir, "version.json"),
+                    Path.Combine(Application.streamingAssetsPath, "version.json"), true);
                 ctx.Log("完成：热更程序集 / HybridCLR AOT / version.json 已同步到 StreamingAssets");
 
                 VerifyRequiredOutputs(ctx);
@@ -578,11 +493,50 @@ namespace Framework.Editor.Release
                 if (report.summary.result != BuildResult.Succeeded)
                     throw new Exception($"BuildPlayer 失败：{report.summary.result}");
 
+                ctx.BuiltPlayerGuid = report.summary.guid.ToString();
+                if (ctx.BuildTarget == BuildTarget.StandaloneWindows || ctx.BuildTarget == BuildTarget.StandaloneWindows64 ||
+                    ctx.BuildTarget == BuildTarget.StandaloneLinux64)
+                    ctx.DesktopPlayerFiles = report.GetFiles().Select(file => file.path).ToArray();
                 ctx.Log($"完成：BuildPlayer 成功，输出：{ctx.BuildOutputPath}");
             }
         }
 
         // ─────────────────────────────────────────────────────────────────────
+        public sealed class SmokeBuiltPlayer : IReleaseStep
+        {
+            public string Name => "SmokeBuiltPlayer";
+            public string Description => "启动本次构建的 Player，核对 Build GUID 与 LaunchFlow 结果";
+            public void Execute(ReleaseContext context)
+            {
+                var ctx = (FullPackageReleaseContext)context;
+                var project = Directory.GetParent(Application.dataPath).FullName;
+                string python = Environment.GetEnvironmentVariable("FRAMEWORKBASE_PYTHON");
+                var start = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = string.IsNullOrEmpty(python) ? (Application.platform == RuntimePlatform.WindowsEditor ? "python" : "python3") : python,
+                    Arguments = "Tools/ci/smoke-player.py",
+                    WorkingDirectory = project,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                start.EnvironmentVariables.Remove("FRAMEWORKBASE_MANIFEST_PRIVATE_KEY_XML_BASE64");
+                start.EnvironmentVariables.Remove("FRAMEWORKBASE_MANIFEST_PRIVATE_KEY_PATH");
+                start.EnvironmentVariables["SMOKE_BUILD_GUID"] = ctx.BuiltPlayerGuid;
+                start.EnvironmentVariables["SMOKE_TARGET"] = ctx.BuildTarget.ToString();
+                start.EnvironmentVariables["SMOKE_PLAYER"] = Path.GetFullPath(ctx.StagedPlayerPath);
+                start.EnvironmentVariables["SMOKE_ENTRY"] = Path.GetFileName(ctx.BuildOutputPath);
+                start.EnvironmentVariables["SMOKE_PACKAGE"] = PlayerSettings.GetApplicationIdentifier(BuildPipeline.GetBuildTargetGroup(ctx.BuildTarget));
+                start.EnvironmentVariables["SMOKE_RELEASE"] = ctx.ReleaseId;
+                start.EnvironmentVariables["SMOKE_REPORT"] = Path.Combine(ctx.ServerDataDir, ctx.ReleaseDirRelative, "launch-smoke.json");
+                using var process = System.Diagnostics.Process.Start(start);
+                process.WaitForExit();
+                if (process.ExitCode != 0 || !File.Exists(start.EnvironmentVariables["SMOKE_REPORT"]))
+                    throw new InvalidOperationException("候选 Player 启动冒烟失败。");
+                ctx.TelemetrySuccess = true;
+                ctx.TelemetryEndReason = TelemetryErrorCodes.Launch.Ok;
+            }
+        }
+
         /// <summary>成功路径收尾：切回 HotUpdateRemote（编排按需加入）。</summary>
         public class SwitchBackHotUpdateRemote : IReleaseStep
         {
@@ -613,18 +567,18 @@ namespace Framework.Editor.Release
         internal static List<string> GetMissingRequiredTables(string dbPath, string[] requiredTables)
         {
             var missing = new List<string>();
-            using (var db = new SQLiteConnection(dbPath))
+            foreach (string table in requiredTables)
             {
-                foreach (string table in requiredTables)
+                string shard = ConfigShardCatalog.ResolveDbPathForTable(dbPath, table, File.Exists, out _);
+                if (!File.Exists(shard))
                 {
-                    int count = db.ExecuteScalar<int>(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
-                        table);
-                    if (count == 0)
-                        missing.Add(table);
+                    missing.Add(table);
+                    continue;
                 }
+                using var db = new SQLiteConnection(shard, SQLiteOpenFlags.ReadOnly);
+                if (db.ExecuteScalar<int>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table) == 0)
+                    missing.Add(table);
             }
-
             return missing;
         }
 
@@ -636,14 +590,14 @@ namespace Framework.Editor.Release
             {
                 ctx.AddValidationResult("critical_tables", false, string.Join(",", missing));
                 throw new Exception(
-                    "首包 config.db 缺少关键表：\n" + string.Join("\n", missing) +
+                    "首包 RefData 缺少关键表：\n" + string.Join("\n", missing) +
                     "\n\n请确认：\n" +
-                    "1) 首包配表.xlsx 含 loading_tips 工作表且已保存；\n" +
+                    "1) Excel 源目录包含启动依赖的工作表且已保存；\n" +
                     "2) 关闭 Excel 后重新点「一键整包构建」；\n" +
                     "3) 查看 Console 是否有 [ExcelReader] 跳过工作表 或 补导失败 日志。");
             }
 
-            ctx.AddValidationResult("critical_tables", true, "language,loading_tips");
+            ctx.AddValidationResult("critical_tables", true, string.Join(",", BootstrapRequiredTables));
         }
     }
 }

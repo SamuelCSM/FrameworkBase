@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -29,6 +30,7 @@ namespace Framework.Editor.Release
             public string ReleaseId;
             public string GeneratedAtUtc;
             public string GitCommit;
+            public string PromotionSourceLedgerSHA256;
             public bool GitWorkingTreeDirty;
             public string UnityVersion;
             public string PackagesLockSHA256;
@@ -76,7 +78,29 @@ namespace Framework.Editor.Release
                         ctx.BuildTarget.ToString());
                 Directory.CreateDirectory(destinationRoot);
 
-                if (File.Exists(ctx.BuildOutputPath))
+                ctx.StagedPlayerPath = Path.Combine(destinationRoot, Path.GetFileName(ctx.BuildOutputPath.TrimEnd(
+                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
+                if (ctx.DesktopPlayerFiles != null)
+                {
+                    string buildRoot = Path.GetDirectoryName(Path.GetFullPath(ctx.BuildOutputPath));
+                    ctx.StagedPlayerPath = Path.ChangeExtension(ctx.StagedPlayerPath, ".zip");
+                    using var stream = File.Create(ctx.StagedPlayerPath);
+                    using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+                    foreach (string file in ctx.DesktopPlayerFiles.Distinct(StringComparer.Ordinal))
+                    {
+                        string relative = GetSafeRelativePath(buildRoot, file);
+                        if (relative.Contains("_BackUpThisFolder_ButDontShipItWithYourGame/") ||
+                            relative.Contains("_BurstDebugInformation_DoNotShip/"))
+                            continue;
+                        var entry = archive.CreateEntry(relative, System.IO.Compression.CompressionLevel.Fastest);
+                        if (ctx.BuildTarget == UnityEditor.BuildTarget.StandaloneLinux64 && relative == Path.GetFileName(ctx.BuildOutputPath))
+                            entry.ExternalAttributes = 0x1ED << 16; // 0755
+                        using var source = File.OpenRead(file);
+                        using var output = entry.Open();
+                        source.CopyTo(output);
+                    }
+                }
+                else if (File.Exists(ctx.BuildOutputPath))
                 {
                     File.Copy(
                         ctx.BuildOutputPath,
@@ -239,27 +263,27 @@ namespace Framework.Editor.Release
 
                 try
                 {
-                    var relativeFiles = new List<string>();
+                    var stagedFiles = new Dictionary<string, string>(StringComparer.Ordinal);
                     foreach (string source in Directory.GetFiles(sourceRoot, "*", SearchOption.AllDirectories))
                     {
                         string relative = GetSafeRelativePath(sourceRoot, source);
-                        string staged = Path.Combine(stagingRoot, relative.Replace('/', Path.DirectorySeparatorChar));
-                        Directory.CreateDirectory(Path.GetDirectoryName(staged));
+                        // Flat staging avoids duplicating the release path under Windows MAX_PATH.
+                        string staged = Path.Combine(stagingRoot, stagedFiles.Count.ToString());
                         File.Copy(source, staged, true);
                         if (!string.Equals(ComputeSHA256(source), ComputeSHA256(staged), StringComparison.OrdinalIgnoreCase))
                             throw new IOException($"发布 staging 复制校验失败：{relative}");
-                        relativeFiles.Add(relative);
+                        stagedFiles.Add(relative, staged);
                     }
 
-                    foreach (string relative in relativeFiles
+                    foreach (string relative in stagedFiles.Keys
                                  .Where(path => path != manifestRelative && path != signatureRelative)
                                  .OrderBy(path => path, StringComparer.Ordinal))
                     {
-                        CommitOne(stagingRoot, targetRoot, relative);
+                        CommitOne(stagedFiles[relative], targetRoot, relative);
                     }
 
-                    CommitOne(stagingRoot, targetRoot, signatureRelative);
-                    CommitOne(stagingRoot, targetRoot, manifestRelative);
+                    CommitOne(stagedFiles[signatureRelative], targetRoot, signatureRelative);
+                    CommitOne(stagedFiles[manifestRelative], targetRoot, manifestRelative);
                     ctx.PublishedRootAbsolute = targetRoot;
                     ctx.Log($"      原子发布完成 → {targetRoot}（version.json 最后提交）");
                 }
@@ -361,6 +385,15 @@ namespace Framework.Editor.Release
 
             ReplaceFile(tempPointer + ".sig", Path.Combine(publishedRoot, "current.json.sig"));
             ReplaceFile(tempPointer, Path.Combine(publishedRoot, "current.json"));
+            WriteVerificationReceipt(publishedRoot, pointer);
+        }
+
+        private static void WriteVerificationReceipt(string channelRoot, Framework.HotUpdate.CurrentPointer pointer)
+        {
+            string path = Environment.GetEnvironmentVariable("FRAMEWORKBASE_RELEASE_RECEIPT");
+            if (string.IsNullOrWhiteSpace(path)) return;
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
+            File.WriteAllText(path, JsonUtility.ToJson(pointer), new UTF8Encoding(false));
         }
 
         /// <summary>
@@ -453,6 +486,7 @@ namespace Framework.Editor.Release
             if (targetInfo == null)
                 throw new InvalidDataException($"回滚目标正本清单无法解析：{targetManifest}");
 
+            RestoreResourceAliases(publishedRoot, targetDir);
             // 渠道根别名同步（旧客户端路径），签名先行、清单最后。
             string aliasSignature = Path.Combine(publishedRoot, "version.json.sig");
             string aliasManifest = Path.Combine(publishedRoot, "version.json");
@@ -542,24 +576,121 @@ namespace Framework.Editor.Release
 
             string releaseRelative = GetSafeRelativePath(sourceRoot, sourceDir);
             string targetDir = Path.Combine(targetRoot, releaseRelative.Replace('/', Path.DirectorySeparatorChar));
-            if (Directory.Exists(targetDir))
-                throw new IOException($"目标环境已存在同 releaseId 版本目录，禁止覆盖：{releaseRelative}");
-
-            // 3. payload 逐字节复制并校验（同产物：SHA-256 必须与源一致）。
-            Directory.CreateDirectory(targetDir);
-            foreach (string sourceFile in Directory.GetFiles(sourceDir, "*", SearchOption.AllDirectories))
+            string sourceLedgerPath = Path.Combine(sourceDir, "ledger.json");
+            string sourceDigest = ComputeSHA256(sourceLedgerPath);
+            Directory.CreateDirectory(targetRoot);
+            using var promotionLock = new FileStream(Path.Combine(targetRoot, ".promotion.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            string targetLedgerPath = Path.Combine(targetDir, "ledger.json");
+            string targetPointerPath = Path.Combine(targetRoot, "current.json");
+            if (!File.Exists(targetLedgerPath))
             {
-                string name = Path.GetFileName(sourceFile);
-                if (name == "version.json" || name == "version.json.sig" || name == "ledger.json")
-                    continue; // 清单重派生、台账重生成，其余全部逐字节复用
-                string relative = GetSafeRelativePath(sourceDir, sourceFile);
-                string destination = Path.Combine(targetDir, relative.Replace('/', Path.DirectorySeparatorChar));
-                Directory.CreateDirectory(Path.GetDirectoryName(destination));
-                File.Copy(sourceFile, destination, false);
-                if (!string.Equals(ComputeSHA256(sourceFile), ComputeSHA256(destination), StringComparison.OrdinalIgnoreCase))
-                    throw new IOException($"晋级复制校验失败：{relative}");
+                if (Directory.Exists(targetDir) && File.Exists(targetPointerPath))
+                {
+                    var active = JsonUtility.FromJson<Framework.HotUpdate.CurrentPointer>(File.ReadAllText(targetPointerPath));
+                    if (string.IsNullOrEmpty(active?.ReleaseId) || active.ReleaseId == releaseId || active.PreviousReleaseId == releaseId)
+                        throw new IOException("现有指针引用了缺失台账的目录，不能覆盖。");
+                }
+                string workRoot = Path.Combine(targetRoot, ".p-" + Guid.NewGuid().ToString("N").Substring(0, 12));
+                string workDir = Path.Combine(workRoot, releaseRelative);
+                try
+                {
+                    PreparePromotion(ctx, sourceProfile, sourceScope, sourceRoot, sourceDir, releaseId,
+                        releaseRelative, workDir, sourceDigest);
+                    VerifyLedgerArtifacts(workRoot, Path.Combine(workDir, "ledger.json"), true);
+                    Directory.CreateDirectory(Path.GetDirectoryName(targetDir));
+                    // 旧发布器会留下尚未写入台账的半成品。保留原目录供排查。
+                    if (Directory.Exists(targetDir))
+                        Directory.Move(targetDir, Path.Combine(targetRoot, ".incomplete-" + Guid.NewGuid().ToString("N")));
+                    Directory.Move(workDir, targetDir);
+                }
+                finally
+                {
+                    if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+                }
             }
 
+            var committed = JsonUtility.FromJson<ReleaseLedger>(File.ReadAllText(targetLedgerPath));
+            if (committed?.PromotionSourceLedgerSHA256 != sourceDigest || committed.Environment != ctx.EnvironmentName ||
+                committed.ReleaseId != releaseId || committed.Channel != ctx.Channel)
+                throw new IOException("同一 releaseId 已由不同源产物或环境占用。");
+            VerifyLedgerArtifacts(targetRoot, targetLedgerPath, immutableOnly: true);
+            string targetManifest = Path.Combine(targetDir, "version.json");
+            var manifest = JsonUtility.FromJson<Framework.HotUpdate.UpdateInfo>(File.ReadAllText(targetManifest));
+            if (manifest.KeyId != ctx.Profile.SigningKeyRef)
+                throw new IOException("现有晋级清单的签名引用与目标环境不符。");
+            RestoreResourceAliases(targetRoot, targetDir);
+            string aliasSig = Path.Combine(targetRoot, "version.json.sig");
+            string aliasManifest = Path.Combine(targetRoot, "version.json");
+            string tempSig = aliasSig + ".promote";
+            string tempManifest = aliasManifest + ".promote";
+            File.Copy(targetManifest + ".sig", tempSig, true);
+            File.Copy(targetManifest, tempManifest, true);
+            ReplaceFile(tempSig, aliasSig);
+            ReplaceFile(tempManifest, aliasManifest);
+
+            string previousReleaseId = string.Empty;
+            if (File.Exists(targetPointerPath))
+            {
+                var existing = JsonUtility.FromJson<Framework.HotUpdate.CurrentPointer>(File.ReadAllText(targetPointerPath));
+                previousReleaseId = existing?.ReleaseId ?? string.Empty;
+                if (previousReleaseId == releaseId)
+                {
+                    WriteVerificationReceipt(targetRoot, existing);
+                    ctx.Log("晋级对象已激活，保留原指针历史。");
+                    return;
+                }
+            }
+            var pointer = new Framework.HotUpdate.CurrentPointer
+            {
+                SchemaVersion = 1,
+                KeyId = ctx.Profile.SigningKeyRef,
+                Env = ctx.EnvironmentName,
+                Platform = platformSegment,
+                Channel = ctx.Channel,
+                AppVersion = manifest.AppVersion,
+                ReleaseId = releaseId,
+                ManifestPath = releaseRelative + "/version.json",
+                PreviousReleaseId = previousReleaseId,
+                SwitchedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                SwitchedBy = string.IsNullOrWhiteSpace(ctx.SwitchedBy)
+                    ? $"{Environment.UserName}@{Environment.MachineName}"
+                    : ctx.SwitchedBy,
+            };
+            CommitPointer(targetRoot, pointer, ctx.Log);
+            ctx.Log($"      晋级完成：{sourceEnv}:{releaseId} → {ctx.EnvironmentName}（同产物重签，payload 零重建）。");
+        }
+
+        private static void RestoreResourceAliases(string channelRoot, string releaseDir)
+        {
+            string resources = Path.Combine(releaseDir, "addressables");
+            if (!Directory.Exists(resources)) return;
+            foreach (string file in Directory.GetFiles(resources, "*", SearchOption.AllDirectories)
+                         .OrderBy(p => p.EndsWith(".hash", StringComparison.Ordinal) ? 1 : 0))
+            {
+                string output = Path.Combine(channelRoot, "addressables", GetSafeRelativePath(resources, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(output));
+                string temporary = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.Copy(file, temporary);
+                ReplaceFile(temporary, output);
+            }
+        }
+
+        private static void PreparePromotion(ReleaseContext ctx, ReleaseProfile sourceProfile, string sourceScope,
+            string sourceRoot, string sourceDir, string releaseId, string releaseRelative, string targetDir, string sourceDigest)
+        {
+            var sourceLedger = JsonUtility.FromJson<ReleaseLedger>(File.ReadAllText(Path.Combine(sourceDir, "ledger.json")));
+            string prefix = releaseRelative + "/";
+            Directory.CreateDirectory(targetDir);
+            foreach (var record in sourceLedger.Artifacts.Where(r => r.Path.StartsWith(prefix, StringComparison.Ordinal)))
+            {
+                string source = Path.Combine(sourceRoot, record.Path);
+                string destination = Path.Combine(targetDir, GetSafeRelativePath(sourceDir, source));
+                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                File.Copy(source, destination);
+                if (!string.Equals(ComputeSHA256(destination), record.SHA256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("晋级产物与源台账不符：" + record.Path);
+            }
             // 4. 重派生清单：payload 哈希不变，仅换 KeyId、重根 URL、刷新时效。
             var manifest = JsonUtility.FromJson<Framework.HotUpdate.UpdateInfo>(
                 File.ReadAllText(Path.Combine(sourceDir, "version.json")));
@@ -573,6 +704,11 @@ namespace Framework.Editor.Release
                     throw new InvalidDataException($"源清单补丁 URL 不在源渠道根下，晋级无法重根：{patch.Url}");
                 patch.Url = targetChannelUrl + patch.Url.Substring(sourceChannelUrl.Length);
             }
+            if (manifest.ResourceCatalog != null && !string.IsNullOrEmpty(manifest.ResourceCatalog.FileName))
+                PromoteResourceCatalog(ctx, sourceProfile, sourceRoot, sourceLedger, releaseRelative,
+                    targetDir, sourceChannelUrl, targetChannelUrl, manifest.ResourceCatalog);
+            else
+                manifest.ResourceCatalog = null;
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             manifest.KeyId = ctx.Profile.SigningKeyRef;
             manifest.IssuedAtUnixSeconds = now;
@@ -584,12 +720,10 @@ namespace Framework.Editor.Release
             if (!UpdateManifestSigner.SignManifestForPublish(targetManifest, ctx.Log, required: true))
                 throw new InvalidOperationException("晋级清单签名失败，已中止。");
 
-            // 5. 重生成目标台账：构建溯源字段照抄源台账，产物记录按目标目录重新枚举。
-            var sourceLedger = JsonUtility.FromJson<ReleaseLedger>(
-                File.ReadAllText(Path.Combine(sourceDir, "ledger.json")));
             var targetLedger = new ReleaseLedger
             {
                 ReleaseId = releaseId,
+                PromotionSourceLedgerSHA256 = sourceDigest,
                 GeneratedAtUtc = DateTime.UtcNow.ToString("O"),
                 GitCommit = sourceLedger?.GitCommit ?? string.Empty,
                 GitWorkingTreeDirty = sourceLedger?.GitWorkingTreeDirty ?? false,
@@ -610,7 +744,7 @@ namespace Framework.Editor.Release
             {
                 targetLedger.Artifacts.Add(new ArtifactRecord
                 {
-                    Path = GetSafeRelativePath(targetRoot, file),
+                    Path = releaseRelative + "/" + GetSafeRelativePath(targetDir, file),
                     Size = new FileInfo(file).Length,
                     SHA256 = ComputeSHA256(file),
                 });
@@ -618,44 +752,50 @@ namespace Framework.Editor.Release
             string targetLedgerPath = Path.Combine(targetDir, "ledger.json");
             File.WriteAllText(targetLedgerPath, JsonUtility.ToJson(targetLedger, true), new UTF8Encoding(false));
 
-            // 6. 目标侧回读校验（Published→Verified）后，别名同步 + 指针切换（Verified→Active）。
-            int verifiedTarget = VerifyLedgerArtifacts(targetRoot, targetLedgerPath, immutableOnly: true);
-            ctx.Log($"      目标侧回读校验通过：{verifiedTarget} 个产物一致。");
+        }
 
-            string aliasSig = Path.Combine(targetRoot, "version.json.sig");
-            string aliasManifest = Path.Combine(targetRoot, "version.json");
-            string tempSig = aliasSig + ".promote";
-            string tempManifest = aliasManifest + ".promote";
-            File.Copy(targetManifest + ".sig", tempSig, true);
-            File.Copy(targetManifest, tempManifest, true);
-            ReplaceFile(tempSig, aliasSig);
-            ReplaceFile(tempManifest, aliasManifest);
-
-            string previousReleaseId = string.Empty;
-            string targetPointerPath = Path.Combine(targetRoot, "current.json");
-            if (File.Exists(targetPointerPath))
+        private static void PromoteResourceCatalog(ReleaseContext ctx, ReleaseProfile sourceProfile, string sourceRoot,
+            ReleaseLedger sourceLedger, string releaseRelative, string targetDir,
+            string sourceChannelUrl, string targetChannelUrl, Framework.HotUpdate.ResourceCatalogFile catalog)
+        {
+            string resources = "addressables/" + HotUpdateReleaseSteps.GetBuildTargetName(ctx.BuildTarget) + "/";
+            string prefix = releaseRelative + "/" + resources;
+            string oldUrl = sourceChannelUrl + prefix;
+            if (string.IsNullOrEmpty(catalog.RelativePath))
             {
-                var existing = JsonUtility.FromJson<Framework.HotUpdate.CurrentPointer>(File.ReadAllText(targetPointerPath));
-                previousReleaseId = existing?.ReleaseId ?? string.Empty;
+                // 老台账的资源在渠道别名目录。只迁移本次台账记录且摘要仍匹配的文件。
+                var records = sourceLedger.Artifacts.Where(r => r.Path.StartsWith(resources, StringComparison.Ordinal)).ToList();
+                if (records.Count == 0) throw new InvalidDataException("旧发行台账缺少 Addressables 产物。");
+                foreach (var record in records)
+                {
+                    if (!Framework.HotUpdate.TrustedCdnRouteSet.IsSafeRelativePath(record.Path))
+                        throw new InvalidDataException("非法资源路径：" + record.Path);
+                    string source = Path.Combine(sourceRoot, record.Path);
+                    string target = Path.Combine(targetDir, record.Path);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    File.Copy(source, target);
+                    if (!string.Equals(ComputeSHA256(target), record.SHA256, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("历史资源已偏离发行台账：" + record.Path);
+                }
+                oldUrl = sourceProfile.BaseUrl.TrimEnd('/') + "/" + resources;
             }
-            var pointer = new Framework.HotUpdate.CurrentPointer
+            else if (catalog.RelativePath != prefix + catalog.FileName)
+                throw new InvalidDataException("资源 Catalog 不在当前不可变版本目录。");
+
+            string catalogPath = Path.Combine(targetDir, resources, catalog.FileName);
+            if (!Framework.HotUpdate.UpdateSecurity.ValidateResourceCatalogFile(catalog, out var reason) ||
+                !string.Equals(ComputeSHA256(catalogPath), catalog.SHA256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("源 Catalog 身份校验失败：" + reason);
+            string catalogJson = File.ReadAllText(catalogPath);
+            string rebased = catalogJson.Replace(oldUrl.TrimEnd('/'), (targetChannelUrl + prefix).TrimEnd('/'));
+            if (rebased != catalogJson)
             {
-                SchemaVersion = 1,
-                KeyId = ctx.Profile.SigningKeyRef,
-                Env = ctx.EnvironmentName,
-                Platform = platformSegment,
-                Channel = ctx.Channel,
-                AppVersion = manifest.AppVersion,
-                ReleaseId = releaseId,
-                ManifestPath = releaseRelative + "/version.json",
-                PreviousReleaseId = previousReleaseId,
-                SwitchedAtUnixSeconds = now,
-                SwitchedBy = string.IsNullOrWhiteSpace(ctx.SwitchedBy)
-                    ? $"{Environment.UserName}@{Environment.MachineName}"
-                    : ctx.SwitchedBy,
-            };
-            CommitPointer(targetRoot, pointer, ctx.Log);
-            ctx.Log($"      晋级完成：{sourceEnv}:{releaseId} → {ctx.EnvironmentName}（同产物重签，payload 零重建）。");
+                File.WriteAllText(catalogPath, rebased, new UTF8Encoding(false));
+                File.WriteAllText(Path.ChangeExtension(catalogPath, ".hash"), Hash128.Compute(rebased).ToString(), new UTF8Encoding(false));
+            }
+            catalog.RelativePath = prefix + catalog.FileName;
+            catalog.Size = new FileInfo(catalogPath).Length;
+            catalog.SHA256 = ComputeSHA256(catalogPath);
         }
 
         /// <summary>
@@ -701,9 +841,8 @@ namespace Framework.Editor.Release
             File.Move(source, destination);
         }
 
-        private static void CommitOne(string stagingRoot, string targetRoot, string relative)
+        private static void CommitOne(string source, string targetRoot, string relative)
         {
-            string source = Path.Combine(stagingRoot, relative.Replace('/', Path.DirectorySeparatorChar));
             string destination = Path.Combine(targetRoot, relative.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(destination));
 

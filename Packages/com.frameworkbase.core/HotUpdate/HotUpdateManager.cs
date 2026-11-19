@@ -54,6 +54,7 @@ namespace Framework.HotUpdate
         private sealed class SignedDocumentDownload
         {
             public CdnDownloadResult Result;
+            public TrustedCdnEndpoint Endpoint;
             public byte[] Bytes;
 
             /// <summary>验签通过的 Base64 签名与 KeyId，用于随代码槽落盘供每次启动重新验签。</summary>
@@ -66,6 +67,8 @@ namespace Framework.HotUpdate
         /// （否则磁盘上只剩本地生成的 slot.json，它拿自己的摘要比对自己，永远自洽）。
         /// </summary>
         private SlotSignatureProof _verifiedManifestProof;
+        internal SlotSignatureProof VerifiedManifestProof => _verifiedManifestProof;
+        internal TrustedCdnEndpoint VerifiedManifestEndpoint { get; private set; }
 
         private readonly struct ManifestSelection
         {
@@ -177,14 +180,6 @@ namespace Framework.HotUpdate
                 byte[] manifestBytes = manifestDownload.Bytes;
                 string json = Encoding.UTF8.GetString(manifestBytes);
 
-                // 保留原始文本而非重新序列化：签名覆盖的是这串字节，重排字段即失效。
-                _verifiedManifestProof = new SlotSignatureProof
-                {
-                    KeyId = manifestDownload.KeyId,
-                    Signature = manifestDownload.Signature,
-                    ManifestJson = json,
-                };
-
                 // 只有原始字节验签通过后，才允许反序列化完整清单并执行版本、平台、渠道及文件集准入。
                 UpdateInfo serverVersion = JsonSerializers.Shared.FromJson<UpdateInfo>(json);
                 if (serverVersion == null)
@@ -212,6 +207,15 @@ namespace Framework.HotUpdate
                     return null;
                 }
 
+                // 保留原始文本而非重新序列化：签名覆盖的是这串字节，重排字段即失效。
+                _verifiedManifestProof = new SlotSignatureProof
+                {
+                    KeyId = manifestDownload.KeyId,
+                    Signature = manifestDownload.Signature,
+                    ManifestJson = json,
+                };
+
+                VerifiedManifestEndpoint = manifestDownload.Endpoint;
                 UpdateType updateType = VersionManager.DetermineUpdateType(localVersion, serverVersion);
                 serverVersion.Type = updateType;
                 if (!string.IsNullOrEmpty(serverVersion.MinCompatibleVersion) &&
@@ -310,6 +314,7 @@ namespace Framework.HotUpdate
         {
             string payloadPath = Path.Combine(Application.temporaryCachePath, payloadTempName);
             string signaturePath = Path.Combine(Application.temporaryCachePath, signatureTempName);
+            TrustedCdnEndpoint acceptedEndpoint = null;
             byte[] acceptedBytes = null;
             string acceptedSignature = null;
             string acceptedKeyId = null;
@@ -394,6 +399,7 @@ namespace Framework.HotUpdate
                             "RSA-SHA256 伴生签名不匹配。");
                     }
 
+                    acceptedEndpoint = route.Endpoint;
                     acceptedBytes = payloadBytes;
                     acceptedSignature = FileStorages.Shared.ReadText(signaturePath);
                     acceptedKeyId = envelope.KeyId;
@@ -406,6 +412,7 @@ namespace Framework.HotUpdate
             {
                 Result = result,
                 Bytes = acceptedBytes,
+                Endpoint = acceptedEndpoint,
                 Signature = acceptedSignature,
                 KeyId = acceptedKeyId,
             };
