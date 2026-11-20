@@ -1,6 +1,9 @@
+using System;
 using System.Collections.Generic;
+using Cysharp.Threading.Tasks;
 using Framework;
 using NUnit.Framework;
+using UnityEngine;
 
 namespace Framework.Tests
 {
@@ -74,6 +77,78 @@ namespace Framework.Tests
         {
             var s = new VfxScheduler(budget: 0);
             Assert.IsFalse(s.Remove(999));
+        }
+
+        [Test]
+        public void VfxManagerCreate_使用自定义Provider而不被Awake默认覆盖()
+        {
+            var fakeProvider = new TrackingGameObjectProvider();
+            VfxManager manager = VfxManager.Create(fakeProvider);
+            try
+            {
+                int handle = manager.PlayAsync("vfx/test", Vector3.zero, Quaternion.identity).GetAwaiter().GetResult();
+                Assert.Greater(handle, 0, "自定义 provider 返回有效实例时应成功播放特效");
+                Assert.AreEqual(1, fakeProvider.GetCalls, "VfxManager.Create 必须使用调用方传入的自定义 provider");
+
+                manager.Stop(handle);
+                Assert.AreEqual(1, fakeProvider.ReleaseCalls, "Stop 必须把实例归还给同一个自定义 provider");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(manager.gameObject);
+                fakeProvider.Cleanup();
+            }
+
+            Assert.IsFalse(fakeProvider.Disposed, "外部传入的 provider 不归 VfxManager 拥有，销毁时不得 Dispose");
+        }
+
+        /// <summary>记录 Get/Release/Dispose 调用次数的测试用实例提供者。</summary>
+        private sealed class TrackingGameObjectProvider : IGameObjectProvider, IDisposable
+        {
+            private readonly List<GameObject> _created = new List<GameObject>();
+
+            /// <summary><see cref="GetAsync"/> 被调用次数。</summary>
+            public int GetCalls { get; private set; }
+
+            /// <summary><see cref="Release"/> 被调用次数。</summary>
+            public int ReleaseCalls { get; private set; }
+
+            /// <summary>是否曾被调用 <see cref="Dispose"/>。</summary>
+            public bool Disposed { get; private set; }
+
+            /// <inheritdoc />
+            public UniTask<GameObject> GetAsync(string key, Transform parent = null)
+            {
+                GetCalls++;
+                var go = new GameObject("vfx_" + key);
+                if (parent != null) go.transform.SetParent(parent, false);
+                _created.Add(go);
+                return UniTask.FromResult(go);
+            }
+
+            /// <inheritdoc />
+            public void Release(GameObject instance)
+            {
+                ReleaseCalls++;
+                if (instance != null) instance.SetActive(false);
+            }
+
+            /// <inheritdoc />
+            public void Dispose()
+            {
+                Disposed = true;
+            }
+
+            /// <summary>清理测试中创建的临时 GameObject。</summary>
+            public void Cleanup()
+            {
+                for (int i = 0; i < _created.Count; i++)
+                {
+                    if (_created[i] != null)
+                        UnityEngine.Object.DestroyImmediate(_created[i]);
+                }
+                _created.Clear();
+            }
         }
     }
 }

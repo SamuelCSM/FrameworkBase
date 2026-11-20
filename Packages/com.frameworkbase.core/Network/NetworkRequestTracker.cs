@@ -306,8 +306,14 @@ namespace Framework.Network
         {
             if (!pending.LoadingShown) return;
             pending.LoadingShown = false;
+            if (_loadingRefCount <= 0)
+            {
+                _loadingRefCount = 0;
+                return;
+            }
+
             _loadingRefCount--;
-            if (_loadingRefCount <= 0) ResetLoading();
+            if (_loadingRefCount == 0) OnHideWaiting?.Invoke();
         }
 
         /// <summary>

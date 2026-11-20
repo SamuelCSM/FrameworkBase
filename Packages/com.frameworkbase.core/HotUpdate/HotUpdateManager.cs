@@ -153,7 +153,7 @@ namespace Framework.HotUpdate
                 }
                 _patchDownloader ??= new PatchDownloader();
 
-                UpdateInfo localVersion = VersionManager.GetLocalVersion();
+                UpdateInfo localVersion = await VersionManager.GetLocalVersionAsync();
 
                 // 指针优先（目标设计 §3）：渠道根 current.json 是唯一可变对象，验签+准入后
                 // 跳转到不可变正本清单；指针对象不存在（旧布局/迁移期）回退渠道根别名。

@@ -4,6 +4,7 @@ using System.Reflection;
 using Framework.Analytics;
 using Framework.Core;
 using Framework.Core.Privacy;
+using Framework.RemoteConfig;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -117,12 +118,42 @@ namespace Framework.Tests
 
             analytics.Track("before_consent");
             Assert.AreEqual(0, analytics.QueuedCount, "配置要求同意时，Analytics 初始化后必须立即关闸");
+            Assert.IsFalse(analytics.HasResolvedDeviceId, "未同意前不得读取设备硬件标识");
             Assert.IsFalse(File.Exists(pendingPath), "未同意前不得保留旧待补报快照，避免之后补发同意前数据");
 
             Assert.IsTrue(analytics.FlushAsync().GetAwaiter().GetResult());
             Assert.AreEqual(0, backend.SendCount, "未同意前 Flush 不得出网");
 
             analytics.OnShutdown();
+            UnityEngine.Object.DestroyImmediate(config);
+        }
+
+        [Test]
+        public void 配置要求同意_RemoteConfig未同意前不读设备ID且不出网()
+        {
+            AppConfigAsset config = ScriptableObject.CreateInstance<AppConfigAsset>();
+            config.RequirePrivacyConsentForAnalytics = true;
+            config.PrivacyPolicyVersion = 7;
+            SetAppConfigForTest(config);
+
+            var remoteConfig = new RemoteConfigManager();
+            remoteConfig.OnInit();
+            var backend = new CountingRemoteConfigBackend();
+            remoteConfig.SetBackend(backend);
+
+            try
+            {
+                Assert.IsFalse(remoteConfig.HasResolvedDeviceId, "未同意前 OnInit 不得读取设备硬件标识");
+                Assert.IsFalse(remoteConfig.FetchAndActivateAsync().GetAwaiter().GetResult(), "未同意前拉取必须被拦截");
+                Assert.AreEqual(0, backend.FetchCount, "未同意前不得调用远端配置后端");
+                Assert.IsFalse(remoteConfig.HasResolvedDeviceId, "拉取被拦截后仍不得读取设备硬件标识");
+            }
+            finally
+            {
+                remoteConfig.ClearCache();
+                remoteConfig.OnShutdown();
+                UnityEngine.Object.DestroyImmediate(config);
+            }
         }
 
         // ── RTBF 抹除 ────────────────────────────────────────────────────────
@@ -130,16 +161,21 @@ namespace Framework.Tests
         [Test]
         public void 抹除_删除遥测残留文件且逐项报告()
         {
-            // 造崩溃记录与启动指标假文件
+            // 造崩溃记录、启动指标与日志导出包假文件
             string crash = Path.Combine(Application.persistentDataPath, "crash_reports.jsonl");
             string metrics = Path.Combine(Application.persistentDataPath, "launch_metrics_last.json");
+            string logDumpsDir = Path.Combine(Application.persistentDataPath, "LogDumps");
+            string logDumpFile = Path.Combine(logDumpsDir, "dump_test.txt");
             File.WriteAllText(crash, "{}");
             File.WriteAllText(metrics, "{}");
+            Directory.CreateDirectory(logDumpsDir);
+            File.WriteAllText(logDumpFile, "userId=secret");
 
             List<PrivacyCompliance.EraseEntry> report = PrivacyCompliance.EraseAllLocalUserData();
 
             Assert.IsFalse(File.Exists(crash), "崩溃记录应被删除");
             Assert.IsFalse(File.Exists(metrics), "启动指标快照应被删除");
+            Assert.IsFalse(Directory.Exists(logDumpsDir), "LogDumps 诊断导出目录应被删除");
             Assert.Greater(report.Count, 0, "应产出逐项报告");
             foreach (PrivacyCompliance.EraseEntry entry in report)
                 Assert.IsTrue(entry.Success, $"纯单测环境所有项都应成功: {entry}");
@@ -163,6 +199,23 @@ namespace Framework.Tests
             {
                 SendCount++;
                 return Cysharp.Threading.Tasks.UniTask.FromResult(true);
+            }
+        }
+
+        /// <summary>记录拉取次数的测试用远程配置后端。</summary>
+        private sealed class CountingRemoteConfigBackend : IRemoteConfigBackend
+        {
+            /// <summary><see cref="FetchAsync"/> 被调用次数。</summary>
+            public int FetchCount;
+
+            /// <inheritdoc />
+            public string Name => "counting-rc";
+
+            /// <inheritdoc />
+            public Cysharp.Threading.Tasks.UniTask<string> FetchAsync(RemoteConfigRequest request)
+            {
+                FetchCount++;
+                return Cysharp.Threading.Tasks.UniTask.FromResult("{\"k\":1}");
             }
         }
 

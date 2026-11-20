@@ -48,6 +48,18 @@ namespace Framework.Core.Telemetry
         UniTask<bool> TryFlushPendingAsync();
     }
 
+    /// <summary>
+    /// 支持隐私同意延迟激活的可选崩溃后端契约。
+    /// 第三方原生崩溃 SDK（如 Bugly）在隐私同意达成前不得启动原生采集与上报；
+    /// 实现此接口的后端可在 <see cref="CrashReporter.NotifyOutboundTelemetryAllowed"/> 触发时完成延迟激活。
+    /// </summary>
+    public interface IPrivacyAwareCrashBackend
+    {
+        /// <summary>隐私同意允许出网采集后调用，由后端延迟启动原生 SDK 并补齐设备标识。</summary>
+        /// <param name="deviceId">同意后取得的设备标识。</param>
+        void OnOutboundTelemetryAllowed(string deviceId);
+    }
+
     /// <summary>崩溃后端 <see cref="ICrashBackend.Install"/> 时的会话信息（仅含框架最早期即可取到的字段）。</summary>
     public readonly struct CrashSessionInfo
     {
@@ -63,12 +75,37 @@ namespace Framework.Core.Telemetry
         /// <summary>设备标识（隐私合规下可能为空串）。</summary>
         public readonly string DeviceId;
 
+        /// <summary>当前是否已获得隐私同意、允许启动原生出网遥测与读取设备标识。</summary>
+        public readonly bool AllowOutboundTelemetry;
+
+        /// <summary>构造默认允许出网遥测的崩溃会话信息。</summary>
+        /// <param name="appVersion">应用版本。</param>
+        /// <param name="buildType">构建类型。</param>
+        /// <param name="persistentDataPath">持久化目录。</param>
+        /// <param name="deviceId">设备标识。</param>
         public CrashSessionInfo(string appVersion, string buildType, string persistentDataPath, string deviceId)
+            : this(appVersion, buildType, persistentDataPath, deviceId, allowOutboundTelemetry: true)
+        {
+        }
+
+        /// <summary>构造包含隐私出网许可标记的崩溃会话信息。</summary>
+        /// <param name="appVersion">应用版本。</param>
+        /// <param name="buildType">构建类型。</param>
+        /// <param name="persistentDataPath">持久化目录。</param>
+        /// <param name="deviceId">设备标识（未同意时为空串）。</param>
+        /// <param name="allowOutboundTelemetry">当前是否允许启动原生出网遥测。</param>
+        public CrashSessionInfo(
+            string appVersion,
+            string buildType,
+            string persistentDataPath,
+            string deviceId,
+            bool allowOutboundTelemetry)
         {
             AppVersion = appVersion;
             BuildType = buildType;
             PersistentDataPath = persistentDataPath;
             DeviceId = deviceId;
+            AllowOutboundTelemetry = allowOutboundTelemetry;
         }
     }
 

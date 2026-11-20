@@ -83,5 +83,18 @@ namespace Framework.Telemetry.Bugly.Tests
             Assert.IsTrue(registered);
             Assert.AreEqual("bugly", CrashReporter.BackendName);
         }
+
+        [Test]
+        public void 隐私未同意时_Bugly延迟启动原生SDK_同意后激活()
+        {
+            var backend = new BuglyCrashBackend(ConfiguredOptions());
+            CrashReporter.Register(backend);
+            CrashReporter.Install(allowOutboundTelemetry: false);
+
+            Assert.IsFalse(backend.IsNativeStarted, "隐私同意未完成前不得启动 Bugly 原生 SDK");
+
+            CrashReporter.NotifyOutboundTelemetryAllowed();
+            Assert.IsTrue(backend.IsNativeStarted, "隐私同意达成后应延迟启动 Bugly 原生 SDK");
+        }
     }
 }

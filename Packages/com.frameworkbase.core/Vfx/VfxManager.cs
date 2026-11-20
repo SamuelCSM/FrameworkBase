@@ -159,10 +159,13 @@ namespace Framework
         public static VfxManager Create(IGameObjectProvider provider = null, Transform root = null)
         {
             var go = new GameObject("[VfxManager]");
+            // 先置为未激活再挂组件，防止 AddComponent 同步触发 Awake 抢先用默认 provider 完成初始化。
+            go.SetActive(false);
             if (root != null)
                 go.transform.SetParent(root, false);
             var manager = go.AddComponent<VfxManager>();
             manager.EnsureInitialized(provider);
+            go.SetActive(true);
             return manager;
         }
 

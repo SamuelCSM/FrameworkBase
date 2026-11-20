@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using Cysharp.Threading.Tasks;
 using Framework.Core;
+using Framework.Core.Privacy;
 using Framework.Serialization;
 using Framework.Storage;
 using UnityEngine;
@@ -57,10 +58,12 @@ namespace Framework.RemoteConfig
         /// <summary>本次会话是否成功拉取过（false 表示当前用的是缓存/默认值）。</summary>
         public bool FetchedThisSession { get; private set; }
 
+        /// <summary>是否已读取过设备硬件标识（隐私合规测试校验用）。</summary>
+        internal bool HasResolvedDeviceId => !string.IsNullOrEmpty(_deviceId);
+
         public override void OnInit()
         {
             _cachePath = Path.Combine(Application.persistentDataPath, CacheFileName);
-            _deviceId = SystemInfo.deviceUniqueIdentifier;
             _appVersion = Application.version;
 
             LoadCacheFromDisk();
@@ -109,6 +112,13 @@ namespace Framework.RemoteConfig
             if (_isFetching)
                 return false;
 
+            // 隐私同意未完成前不出网、不采集设备标识，沿用缓存与代码默认值。
+            if (!PrivacyConsent.IsOutboundDataAllowed())
+            {
+                GameLog.Log("[RemoteConfigManager] 隐私同意未完成，跳过远程配置拉取");
+                return false;
+            }
+
             IRemoteConfigBackend backend = Backend();
             if (backend == null)
                 return false;
@@ -118,7 +128,7 @@ namespace Framework.RemoteConfig
             {
                 var request = new RemoteConfigRequest
                 {
-                    DeviceId = _deviceId,
+                    DeviceId = ResolveDeviceId(),
                     UserId = _userId,
                     AppVersion = _appVersion,
                     Channel = ChannelName(),
@@ -333,7 +343,7 @@ namespace Framework.RemoteConfig
                     return true; // 判定有效，结果为关。
                 if (percent < 100)
                 {
-                    enabled = StableHash.Bucket($"{_deviceId}:{key}") < percent;
+                    enabled = StableHash.Bucket($"{ResolveDeviceId()}:{key}") < percent;
                     return true;
                 }
             }
@@ -444,6 +454,21 @@ namespace Framework.RemoteConfig
 
         /// <summary>当前 Unix 秒。抽成方法便于单测按需替换时间源判定过期。</summary>
         private static long NowUnixSeconds() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        /// <summary>
+        /// 惰性读取设备标识：仅在隐私同意允许出网采集时才访问 <see cref="SystemInfo.deviceUniqueIdentifier"/>，
+        /// 同意前返回空字符串，避免启动阶段在用户同意隐私协议前触发硬件标识采集。
+        /// </summary>
+        /// <returns>允许采集时返回设备标识，否则返回空字符串。</returns>
+        private string ResolveDeviceId()
+        {
+            if (!PrivacyConsent.IsOutboundDataAllowed())
+                return string.Empty;
+
+            if (string.IsNullOrEmpty(_deviceId))
+                _deviceId = SystemInfo.deviceUniqueIdentifier;
+            return _deviceId;
+        }
 
         private string ChannelName()
         {

@@ -162,5 +162,33 @@ namespace Framework.Tests
             var client = new Framework.Network.TcpClient();
             Assert.IsFalse(client.Send(new byte[] { 1, 2, 3 }));
         }
+
+        [Test]
+        public void 等待遮罩引用归零时触发隐藏_含并发重叠与CancelAll()
+        {
+            var tracker = new NetworkRequestTracker();
+            int showCount = 0;
+            int hideCount = 0;
+            tracker.OnShowWaiting += () => showCount++;
+            tracker.OnHideWaiting += () => hideCount++;
+
+            var loadingConfig = new NetworkRequestConfig { ShowLoadingDelayMs = 0, TimeoutMs = 10000 };
+            ushort seq1 = tracker.Register(1, null, null, null, loadingConfig);
+            ushort seq2 = tracker.Register(1, null, null, null, loadingConfig);
+            Assert.AreEqual(1, showCount, "并发多个展示遮罩的请求只触发一次 OnShowWaiting");
+            Assert.AreEqual(0, hideCount);
+
+            Assert.IsTrue(tracker.TryComplete(1, seq1, Array.Empty<byte>()));
+            Assert.AreEqual(0, hideCount, "仍有其他展示遮罩的请求在途时不得提前隐藏");
+
+            Assert.IsTrue(tracker.TryComplete(1, seq2, Array.Empty<byte>()));
+            Assert.AreEqual(1, hideCount, "最后一个请求完成时必须触发 OnHideWaiting");
+
+            // 再次注册并通过 CancelAll 清空：同样必须触发一次隐藏且不重复触发。
+            tracker.Register(1, null, null, null, loadingConfig);
+            Assert.AreEqual(2, showCount);
+            tracker.CancelAll();
+            Assert.AreEqual(2, hideCount, "CancelAll 清空所有在途请求后必须触发一次 OnHideWaiting");
+        }
     }
 }

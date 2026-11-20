@@ -27,6 +27,9 @@ namespace Framework.Core.Telemetry
         /// <summary>是否已挂接（幂等保护）。</summary>
         private static bool _installed;
 
+        /// <summary>当前是否已允许出网遥测与硬件设备标识采集。</summary>
+        private static bool _outboundTelemetryAllowed;
+
         /// <summary>当前后端名（未装配时为 none）。</summary>
         public static string BackendName => _backend?.Name ?? "none";
 
@@ -57,14 +60,23 @@ namespace Framework.Core.Telemetry
         }
 
         /// <summary>
-        /// 挂接崩溃捕获（幂等）。应在框架初始化最早期调用。
+        /// 挂接崩溃捕获（幂等，默认允许出网遥测）。应在框架初始化最早期调用。
         /// 未经 <see cref="Register"/> 预置后端时落默认 <see cref="LocalFileCrashBackend"/>
         /// （仅覆盖托管异常，非危险兜底，故只 info 日志、不告警）。
         /// </summary>
-        public static void Install()
+        public static void Install() => Install(allowOutboundTelemetry: true);
+
+        /// <summary>
+        /// 挂接崩溃捕获（幂等），按隐私同意状态决定是否立即读取设备标识与允许原生后端出网初始化。
+        /// 当 <paramref name="allowOutboundTelemetry"/> 为 false 时不读取 <c>SystemInfo.deviceUniqueIdentifier</c>，
+        /// 托管异常监听仍就位；用户同意后再调用 <see cref="NotifyOutboundTelemetryAllowed"/> 激活原生后端。
+        /// </summary>
+        /// <param name="allowOutboundTelemetry">当前是否允许启动原生出网遥测并读取设备标识。</param>
+        public static void Install(bool allowOutboundTelemetry)
         {
             if (_installed) return;
             _installed = true;
+            _outboundTelemetryAllowed = allowOutboundTelemetry;
 
             if (_backend == null)
             {
@@ -73,12 +85,15 @@ namespace Framework.Core.Telemetry
                             "（仅覆盖托管异常；原生崩溃 / ANR / OOM 需接入厂商扩展包）");
             }
 
-            // persistentDataPath / version / deviceId 只能在主线程访问，Install 在主线程取好交给后端。
+            // persistentDataPath / version / deviceId 只能在主线程访问，Install 在主线程取好交给后端；
+            // 隐私同意未完成前不读取 deviceUniqueIdentifier，交由后端按 AllowOutboundTelemetry 延迟启动。
+            string deviceId = allowOutboundTelemetry ? SystemInfo.deviceUniqueIdentifier : string.Empty;
             var session = new CrashSessionInfo(
                 Application.version,
                 BuildTypeString(),
                 Application.persistentDataPath,
-                SystemInfo.deviceUniqueIdentifier);
+                deviceId,
+                allowOutboundTelemetry);
 
             try
             {
@@ -90,6 +105,29 @@ namespace Framework.Core.Telemetry
             }
 
             Application.logMessageReceivedThreaded += OnLogMessage;
+        }
+
+        /// <summary>
+        /// 通知崩溃后端隐私同意已达成（幂等）。
+        /// 仅在启动时以 <c>allowOutboundTelemetry=false</c> 安装的情况下生效，
+        /// 会在此刻读取设备标识并通知实现 <see cref="IPrivacyAwareCrashBackend"/> 的后端延迟启动原生 SDK。
+        /// </summary>
+        public static void NotifyOutboundTelemetryAllowed()
+        {
+            if (!_installed || _outboundTelemetryAllowed) return;
+            _outboundTelemetryAllowed = true;
+
+            if (_backend is IPrivacyAwareCrashBackend privacyAware)
+            {
+                try
+                {
+                    privacyAware.OnOutboundTelemetryAllowed(SystemInfo.deviceUniqueIdentifier);
+                }
+                catch (Exception ex)
+                {
+                    GameLog.Error($"[CrashReporter] 后端 {_backend.Name} 隐私同意后激活异常：{ex.Message}");
+                }
+            }
         }
 
         /// <summary>设置归因用户（登录成功 / 切号后调用）。未 Install 时静默忽略。</summary>
@@ -129,6 +167,7 @@ namespace Framework.Core.Telemetry
             if (!_installed) return;
             Application.logMessageReceivedThreaded -= OnLogMessage;
             _installed = false;
+            _outboundTelemetryAllowed = false;
             _backend = null;
         }
 

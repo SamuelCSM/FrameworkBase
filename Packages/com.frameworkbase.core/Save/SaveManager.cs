@@ -63,10 +63,108 @@ namespace Framework.Save
         private readonly object _fileLocksGate = new object();
 
         /// <summary>
-        /// 存档删除世代号。任何删除（单档 / 单账号 / 全设备）都递增它，
-        /// 使在途写入能发现"我要写的数据早于一次删除"，从而不把已删存档复活。
+        /// 在途写档令牌表：记录当前正在等待锁或写入磁盘的存档操作，
+        /// 供删除操作按作用域（单档 / 单账号 / 全设备）精准作废对应的在途写入，避免误伤无关存档。
         /// </summary>
-        private long _deleteGeneration;
+        private readonly HashSet<InFlightSaveToken> _inFlightSaves = new HashSet<InFlightSaveToken>();
+
+        /// <summary>_inFlightSaves 自身的短临界区锁，不覆盖任何文件 IO。</summary>
+        private readonly object _inFlightSavesGate = new object();
+
+        /// <summary>单次在途写档的作废跟踪令牌，绑定该次写入所属账号与目标主档路径。</summary>
+        private sealed class InFlightSaveToken
+        {
+            /// <summary>发起写档时的账号标识。</summary>
+            public readonly string UserId;
+
+            /// <summary>本次写档的目标主档绝对路径。</summary>
+            public readonly string SavePath;
+
+            /// <summary>是否已被匹配作用域的删除操作作废。</summary>
+            public bool Invalidated;
+
+            /// <summary>构造在途写档令牌。</summary>
+            /// <param name="userId">发起写档时的账号标识。</param>
+            /// <param name="savePath">本次写档的目标主档绝对路径。</param>
+            public InFlightSaveToken(string userId, string savePath)
+            {
+                UserId = userId;
+                SavePath = savePath;
+            }
+        }
+
+        /// <summary>登记一次在途写档操作，供后续删除按作用域精准判定是否需要作废。</summary>
+        /// <param name="userId">发起写档时的账号标识。</param>
+        /// <param name="savePath">本次写档的目标主档绝对路径。</param>
+        /// <returns>本次写档对应的跟踪令牌。</returns>
+        private InFlightSaveToken RegisterInFlightSave(string userId, string savePath)
+        {
+            var token = new InFlightSaveToken(userId, savePath);
+            lock (_inFlightSavesGate)
+            {
+                _inFlightSaves.Add(token);
+            }
+            return token;
+        }
+
+        /// <summary>注销已结束的在途写档令牌，避免跟踪集合残留。</summary>
+        /// <param name="token">本次写档对应的跟踪令牌。</param>
+        private void UnregisterInFlightSave(InFlightSaveToken token)
+        {
+            lock (_inFlightSavesGate)
+            {
+                _inFlightSaves.Remove(token);
+            }
+        }
+
+        /// <summary>查询指定在途写档是否已被匹配作用域的删除操作作废。</summary>
+        /// <param name="token">待检查的在途写档令牌。</param>
+        /// <returns>已被作废返回 true。</returns>
+        private bool IsSaveInvalidated(InFlightSaveToken token)
+        {
+            lock (_inFlightSavesGate)
+            {
+                return token.Invalidated;
+            }
+        }
+
+        /// <summary>作废指向指定主档路径的全部在途写档，不影响其他槽位或其他类型的存档写入。</summary>
+        /// <param name="savePath">被删除的主档绝对路径。</param>
+        private void InvalidateInFlightSavesByPath(string savePath)
+        {
+            lock (_inFlightSavesGate)
+            {
+                foreach (InFlightSaveToken token in _inFlightSaves)
+                {
+                    if (string.Equals(token.SavePath, savePath, StringComparison.Ordinal))
+                        token.Invalidated = true;
+                }
+            }
+        }
+
+        /// <summary>作废指定账号下的全部在途写档，不影响其他账号的存档写入。</summary>
+        /// <param name="userId">被整体删除的账号标识。</param>
+        private void InvalidateInFlightSavesByUser(string userId)
+        {
+            lock (_inFlightSavesGate)
+            {
+                foreach (InFlightSaveToken token in _inFlightSaves)
+                {
+                    if (string.Equals(token.UserId, userId, StringComparison.Ordinal))
+                        token.Invalidated = true;
+                }
+            }
+        }
+
+        /// <summary>作废当前所有账号、所有槽位的全部在途写档。</summary>
+        private void InvalidateAllInFlightSaves()
+        {
+            lock (_inFlightSavesGate)
+            {
+                foreach (InFlightSaveToken token in _inFlightSaves)
+                    token.Invalidated = true;
+            }
+        }
 
         /// <summary>带引用计数的档案锁条目。计数为 0 表示无人持有也无人等待，可以安全移出字典。</summary>
         private sealed class FileLockEntry
@@ -245,69 +343,75 @@ namespace Framework.Save
         /// </summary>
         public async UniTask SaveAsync<T>(T data, int slot = 0) where T : SaveData
         {
-            // 记下发起时的删除世代：本次要写的是这一刻的数据，之后若发生删除，这份数据就已经过期。
-            long generation = Volatile.Read(ref _deleteGeneration);
+            string userId     = _currentUserId;
+            string savePath   = SlotPath<T>(slot);
+            string backupPath = BackupPath<T>(slot);
+            string userDir    = UserDir; // 捕获当前账号目录，避免线程池上重算依赖 _currentUserId
 
-            var json      = JsonSerializers.Shared.ToJson(data, false);
-            var encrypted = AesHelper.Encrypt(AesHelper.Purpose.Save, json);
-
-            // 完整性用 HMAC-SHA256（encrypt-then-MAC）：篡改后无 MAC Key 无法重算合法完整性码。
-            // MAC 覆盖「认证头(方案 m + 版本 v + 账号 + 类型全名 + 槽位) + 密文」，把元数据与归属一并
-            // 绑进签名——既防篡改 v/m 与方案降级，也让密文离开自己的账号/类型/槽位后失效。
-            string userId = _currentUserId;
-            var envelope = new SaveEnvelope
-            {
-                v = data.dataVersion,
-                d = Convert.ToBase64String(encrypted),
-                m = MacSchemeContextBound,
-            };
-            envelope.h = AesHelper.HmacSha256Hex(
-                AesHelper.Purpose.Save,
-                BuildMacInput(envelope.m, envelope.v, userId, typeof(T).FullName, slot, encrypted));
-            var envelopeJson = JsonSerializers.Shared.ToJson(envelope, false);
-
-            var savePath   = SlotPath<T>(slot);
-            var backupPath = BackupPath<T>(slot);
-            var userDir    = UserDir; // 捕获当前账号目录，避免线程池上重算依赖 _currentUserId
-
-            // 同一档案串行化：上方 JSON 序列化/加密已在调用线程（主线程）完成，
-            // 此处仅串行化文件 IO，不影响主线程序列化语义。
-            FileLockEntry fileLock = AcquireFileLock(savePath);
-            await fileLock.Semaphore.WaitAsync();
+            // 登记本次在途写档令牌：后续仅当匹配作用域（同路径 / 同账号 / 全设备）发生删除时才作废本次写入。
+            InFlightSaveToken saveToken = RegisterInFlightSave(userId, savePath);
             try
             {
-                // 等锁期间该档案被删除：写下去等于把玩家（或 RTBF 流程）刚删掉的存档复活。
-                if (Volatile.Read(ref _deleteGeneration) != generation)
-                {
-                    GameLog.Warning($"[SaveManager] 写档期间存档已被删除，放弃写入 type={typeof(T).Name} slot={slot}");
-                    return;
-                }
+                var json      = JsonSerializers.Shared.ToJson(data, false);
+                var encrypted = AesHelper.Encrypt(AesHelper.Purpose.Save, json);
 
-                await UniTask.RunOnThreadPool(() =>
+                // 完整性用 HMAC-SHA256（encrypt-then-MAC）：篡改后无 MAC Key 无法重算合法完整性码。
+                // MAC 覆盖「认证头(方案 m + 版本 v + 账号 + 类型全名 + 槽位) + 密文」，把元数据与归属一并
+                // 绑进签名——既防篡改 v/m 与方案降级，也让密文离开自己的账号/类型/槽位后失效。
+                var envelope = new SaveEnvelope
                 {
-                    FileStorages.Shared.EnsureDirectory(userDir);
-                    FileStorages.Shared.AtomicWriteText(savePath, envelopeJson, backupPath);
-                });
+                    v = data.dataVersion,
+                    d = Convert.ToBase64String(encrypted),
+                    m = MacSchemeContextBound,
+                };
+                envelope.h = AesHelper.HmacSha256Hex(
+                    AesHelper.Purpose.Save,
+                    BuildMacInput(envelope.m, envelope.v, userId, typeof(T).FullName, slot, encrypted));
+                var envelopeJson = JsonSerializers.Shared.ToJson(envelope, false);
 
-                // 写盘途中发生删除：删除是同步的、不等在途写入，因此由写入方负责把刚落盘的文件补删掉。
-                // 这样"删除后不留残档"这一最终状态成立，代价是残档短暂存在过——对账号注销与 RTBF 足够。
-                if (Volatile.Read(ref _deleteGeneration) != generation)
+                // 同一档案串行化：上方 JSON 序列化/加密已在调用线程（主线程）完成，
+                // 此处仅串行化文件 IO，不影响主线程序列化语义。
+                FileLockEntry fileLock = AcquireFileLock(savePath);
+                await fileLock.Semaphore.WaitAsync();
+                try
                 {
+                    // 等锁期间目标档案被删除：写下去等于把玩家（或 RTBF 流程）刚删掉的存档复活。
+                    if (IsSaveInvalidated(saveToken))
+                    {
+                        GameLog.Warning($"[SaveManager] 写档期间存档已被删除，放弃写入 type={typeof(T).Name} slot={slot}");
+                        return;
+                    }
+
                     await UniTask.RunOnThreadPool(() =>
                     {
-                        FileStorages.Shared.TryDeleteFile(savePath);
-                        FileStorages.Shared.TryDeleteFile(backupPath);
+                        FileStorages.Shared.EnsureDirectory(userDir);
+                        FileStorages.Shared.AtomicWriteText(savePath, envelopeJson, backupPath);
                     });
-                    GameLog.Warning($"[SaveManager] 写档落盘后发现存档已被删除，已回收残档 type={typeof(T).Name} slot={slot}");
-                    return;
+
+                    // 写盘途中目标档案被删除：删除是同步的、不等在途写入，因此由写入方负责把刚落盘的文件补删掉。
+                    // 这样"删除后不留残档"这一最终状态成立，代价是残档短暂存在过——对账号注销与 RTBF 足够。
+                    if (IsSaveInvalidated(saveToken))
+                    {
+                        await UniTask.RunOnThreadPool(() =>
+                        {
+                            FileStorages.Shared.TryDeleteFile(savePath);
+                            FileStorages.Shared.TryDeleteFile(backupPath);
+                        });
+                        GameLog.Warning($"[SaveManager] 写档落盘后发现存档已被删除，已回收残档 type={typeof(T).Name} slot={slot}");
+                        return;
+                    }
                 }
+                finally
+                {
+                    ReleaseFileLock(savePath, fileLock);
+                }
+
+                GameLog.Log($"[SaveManager] 写档成功 user={userId} type={typeof(T).Name} slot={slot}");
             }
             finally
             {
-                ReleaseFileLock(savePath, fileLock);
+                UnregisterInFlightSave(saveToken);
             }
-
-            GameLog.Log($"[SaveManager] 写档成功 user={_currentUserId} type={typeof(T).Name} slot={slot}");
         }
 
         /// <summary>
@@ -440,32 +544,33 @@ namespace Framework.Save
 
         /// <summary>
         /// 删除当前账号指定类型 + 槽位的存档（包括备份）。
-        /// 递增删除世代号，使发起于本次删除之前的在途写入不会把该存档重新写出来。
+        /// 仅作废目标主档路径对应的在途写入，不影响同账号其他类型或其他槽位的并发写档。
         /// </summary>
         public void DeleteSave<T>(int slot = 0) where T : SaveData
         {
-            Interlocked.Increment(ref _deleteGeneration);
-            TryDeleteFile(SlotPath<T>(slot));
+            string targetPath = SlotPath<T>(slot);
+            InvalidateInFlightSavesByPath(targetPath);
+            TryDeleteFile(targetPath);
             TryDeleteFile(BackupPath<T>(slot));
             GameLog.Log($"[SaveManager] 已删除存档 user={_currentUserId} type={typeof(T).Name} slot={slot}");
         }
 
         /// <summary>
-        /// 删除当前账号的全部存档（保留其他账号数据）。同样递增删除世代号拦住在途写入。
+        /// 删除当前账号的全部存档（保留其他账号数据）。仅作废当前账号下的在途写入。
         /// </summary>
         public void DeleteCurrentUserSaves()
         {
-            Interlocked.Increment(ref _deleteGeneration);
+            InvalidateInFlightSavesByUser(_currentUserId);
             FileStorages.Shared.DeleteDirectory(UserDir, recursive: true);
             GameLog.Log($"[SaveManager] 已删除账号 {_currentUserId} 的全部存档");
         }
 
         /// <summary>
-        /// 删除本设备所有账号的全部存档（慎用）。同样递增删除世代号拦住在途写入。
+        /// 删除本设备所有账号的全部存档（慎用）。作废当前全部账号的在途写入。
         /// </summary>
         public void DeleteAllSaves()
         {
-            Interlocked.Increment(ref _deleteGeneration);
+            InvalidateAllInFlightSaves();
             var root = Path.Combine(Application.persistentDataPath, "saves");
             FileStorages.Shared.DeleteDirectory(root, recursive: true);
             GameLog.Log("[SaveManager] 已删除全设备所有存档");

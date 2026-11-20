@@ -90,13 +90,17 @@ namespace Framework.Core.Privacy
             });
             Run(report, "启动指标快照", () => DeleteFile("launch_metrics_last.json"));
 
-            // 6. 文件日志（可能含 userId 等标识）：先停写再删目录
+            // 6. 文件日志与诊断导出包（可能含 userId、堆栈等敏感标识）：先停写再删目录
             Run(report, "文件日志", () =>
             {
                 GameLog.Shutdown();
                 string logDir = Path.Combine(Application.persistentDataPath, "Logs");
                 if (Directory.Exists(logDir))
                     Directory.Delete(logDir, recursive: true);
+
+                string dumpDir = Path.Combine(Application.persistentDataPath, "LogDumps");
+                if (Directory.Exists(dumpDir))
+                    Directory.Delete(dumpDir, recursive: true);
             });
 
             foreach (EraseEntry entry in report)

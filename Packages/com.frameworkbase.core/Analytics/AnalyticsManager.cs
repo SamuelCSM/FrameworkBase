@@ -82,10 +82,12 @@ namespace Framework.Analytics
         /// <summary>当前队列长度（监控/测试用）。</summary>
         public int QueuedCount => _queue.Count;
 
+        /// <summary>是否已读取过设备硬件标识（隐私合规测试校验用）。</summary>
+        internal bool HasResolvedDeviceId => !string.IsNullOrEmpty(_deviceId);
+
         public override void OnInit()
         {
             _sessionId = Guid.NewGuid().ToString("N");
-            _deviceId = SystemInfo.deviceUniqueIdentifier;
             _appVersion = Application.version;
             _pendingFilePath = Path.Combine(Application.persistentDataPath, PendingFileName);
 
@@ -151,18 +153,20 @@ namespace Framework.Analytics
                 GameLog.Error($"[AnalyticsManager] 事件字典违规: {violations[i]}");
 #endif
 
+            string deviceId = ResolveDeviceId();
+
             // 丢弃补报：队列曾溢出时，把丢弃数作为质量信号随后续事件带出
             if (_droppedSinceLastReport > 0)
             {
                 int dropped = _droppedSinceLastReport;
                 _droppedSinceLastReport = 0;
                 EnqueueSerialized(AnalyticsJson.SerializeEvent(
-                    NewEventId(), "analytics_dropped", NowMs(), _sessionId, _deviceId, _userId, _appVersion, ChannelName(),
+                    NewEventId(), "analytics_dropped", NowMs(), _sessionId, deviceId, _userId, _appVersion, ChannelName(),
                     new Dictionary<string, object> { { "count", dropped } }));
             }
 
             EnqueueSerialized(AnalyticsJson.SerializeEvent(
-                NewEventId(), eventName, NowMs(), _sessionId, _deviceId, _userId, _appVersion, ChannelName(), properties));
+                NewEventId(), eventName, NowMs(), _sessionId, deviceId, _userId, _appVersion, ChannelName(), properties));
 
             if (_queue.Count >= BatchSize)
                 FlushAsync().Forget();
@@ -364,6 +368,15 @@ namespace Framework.Analytics
                 : new HttpJsonAnalyticsBackend(url);
             GameLog.Log($"[AnalyticsManager] 默认埋点后端: {_backend.Name}");
             return _backend;
+        }
+
+        /// <summary>惰性读取设备标识：仅在隐私采集闸门打开并实际产生事件时访问系统设备 ID。</summary>
+        /// <returns>设备标识字符串。</returns>
+        private string ResolveDeviceId()
+        {
+            if (string.IsNullOrEmpty(_deviceId))
+                _deviceId = SystemInfo.deviceUniqueIdentifier;
+            return _deviceId;
         }
 
         private string ChannelName()
