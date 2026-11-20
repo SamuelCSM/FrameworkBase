@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
@@ -46,18 +47,44 @@ namespace Framework
         // ── Button 点击 ────────────────────────────────────────────────────
 
         /// <summary>
-        /// 清除所有已有监听，绑定新的点击回调，并自动向 UITracker 上报。
-        /// 这是业务层最常见的按钮绑定模式，避免重复绑定。
+        /// 跟踪单个 <see cref="Button"/> 上由 <see cref="AddClick(Button, UnityAction)"/> 绑定的业务回调，
+        /// 重复绑定时只替换业务回调本身，避免误删 <c>UITargetRegistry</c> 等框架监听器。
         /// </summary>
+        private sealed class ButtonClickSlot
+        {
+            /// <summary>最近一次通过 <see cref="AddClick(Button, UnityAction)"/> 注册的包装监听。</summary>
+            public UnityAction Handler;
+        }
+
+        private static readonly ConditionalWeakTable<Button, ButtonClickSlot> _buttonClickSlots =
+            new ConditionalWeakTable<Button, ButtonClickSlot>();
+
+        /// <summary>
+        /// 替换当前按钮通过 <see cref="AddClick(Button, UnityAction)"/> 绑定的业务点击回调，并自动向 UITracker 上报。
+        /// 仅移除上一次由本方法注册的监听，保留 <c>UITargetRegistry</c> 与 Inspector 持久监听等其他订阅者。
+        /// </summary>
+        /// <param name="btn">目标按钮。</param>
+        /// <param name="action">新的点击回调；传 null 表示仅解绑先前通过本方法注册的回调。</param>
         public static void AddClick(this Button btn, UnityAction action)
         {
             if (btn == null) return;
-            btn.onClick.RemoveAllListeners();
-            btn.onClick.AddListener(() =>
+
+            ButtonClickSlot slot = _buttonClickSlots.GetOrCreateValue(btn);
+            if (slot.Handler != null)
+            {
+                btn.onClick.RemoveListener(slot.Handler);
+                slot.Handler = null;
+            }
+
+            if (action == null) return;
+
+            UnityAction wrapped = () =>
             {
                 UITracker.Record(btn.gameObject, UIEventType.Click);
-                action?.Invoke();
-            });
+                action.Invoke();
+            };
+            slot.Handler = wrapped;
+            btn.onClick.AddListener(wrapped);
         }
 
         /// <summary>追加点击监听（不清除已有监听，自动埋点）</summary>

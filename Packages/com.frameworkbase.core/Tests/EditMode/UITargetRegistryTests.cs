@@ -87,6 +87,35 @@ namespace Framework.Tests
         }
 
         [Test]
+        public void AddClick重复绑定仅替换自身回调_不破坏UITargetRegistry点击监听()
+        {
+            var registry = new UITargetRegistry();
+            GameObject go = CreateButton("target_btn", out RectTransform rect, out Button button);
+            try
+            {
+                int targetClicks = 0;
+                int firstClicks = 0;
+                int secondClicks = 0;
+
+                using (registry.Register(3001, rect, button))
+                using (registry.SubscribeClick(3001, _ => targetClicks++))
+                {
+                    button.AddClick(() => firstClicks++);
+                    button.AddClick(() => secondClicks++);
+                    button.onClick.Invoke();
+                }
+
+                Assert.AreEqual(0, firstClicks, "重复调用 AddClick 应解绑上一次通过 AddClick 注册的业务监听");
+                Assert.AreEqual(1, secondClicks, "最新的业务点击回调应正常触发");
+                Assert.AreEqual(1, targetClicks, "AddClick 不得误删 UITargetRegistry 的点击监听");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
         public void 通知期间注销其它Target的订阅_最外层结束即压实不滞留()
         {
             var registry = new UITargetRegistry();

@@ -513,6 +513,14 @@ namespace Framework.HotUpdate
                 rejectReason = $"资源 Catalog 文件名不是安全的 .json 叶子名：{catalog.FileName}";
                 return false;
             }
+            if (!string.IsNullOrEmpty(catalog.RelativePath) &&
+                (!TrustedCdnRouteSet.IsSafeRelativePath(catalog.RelativePath) ||
+                 !catalog.RelativePath.StartsWith("releases/", StringComparison.Ordinal) ||
+                 !catalog.RelativePath.EndsWith("/" + catalog.FileName, StringComparison.Ordinal)))
+            {
+                rejectReason = "资源 Catalog 发行路径无效。";
+                return false;
+            }
             if (catalog.Size <= 0)
             {
                 rejectReason = $"资源 Catalog Size 必须大于 0：{catalog.FileName}";

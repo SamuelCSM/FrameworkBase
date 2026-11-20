@@ -43,60 +43,58 @@ namespace Framework.Core.Privacy
         /// <returns>逐项执行报告（供 UI 展示或日志留痕）。</returns>
         public static List<EraseEntry> EraseAllLocalUserData()
         {
-            var report = new List<EraseEntry>();
+            return EraseAllLocalUserData(Application.persistentDataPath, GameEntry.Analytics, GameEntry.RemoteConfig,
+                revokeTelemetry: Telemetry.CrashReporter.NotifyOutboundTelemetryRevoked,
+                deleteSaves: () => Save.SaveManager.Instance.DeleteAllSaves(),
+                deletePrefs: () => Save.SaveManager.Instance.DeleteAllPrefs(),
+                deleteSecrets: () => Security.SecureStorage.DeleteAll(),
+                stopLogging: GameLog.Shutdown);
+        }
 
-            // 1. 埋点：先关采集闸门断掉新事件来源，再清内存队列 + analytics_pending.jsonl 落盘快照。
-            //    顺序不能反：先清后关的话，两步之间产生的事件会留在队列里被后续冲刷送出。
+        internal static List<EraseEntry> EraseAllLocalUserData(string root,
+            Analytics.AnalyticsManager analytics, RemoteConfig.RemoteConfigManager remoteConfig,
+            Action revokeTelemetry, Action deleteSaves, Action deletePrefs, Action deleteSecrets, Action stopLogging)
+        {
+            var report = new List<EraseEntry>();
+            Run(report, "停止崩溃遥测", revokeTelemetry);
             Run(report, "埋点队列与落盘快照", () =>
             {
-                var analytics = GameEntry.Analytics;
                 if (analytics != null)
                 {
                     analytics.CollectionEnabled = false;
                     analytics.ClearQueue();
                 }
-                else
-                {
-                    DeleteFile("analytics_pending.jsonl"); // 未接线时直接删文件兜底
-                }
+                DeleteFile(root, "analytics_pending.jsonl");
             });
-
-            // 2. 远程配置缓存（含按设备定向的历史内容）
             Run(report, "远程配置缓存", () =>
             {
-                var remoteConfig = GameEntry.RemoteConfig;
-                if (remoteConfig != null)
-                    remoteConfig.ClearCache();
-                else
-                    DeleteFile("remote_config_cache.json");
+                remoteConfig?.ClearCache();
+                DeleteFile(root, "remote_config_cache.json");
             });
-
-            // 3. 全部账号的加密存档 + PlayerPrefs（语言/同意状态一并清空，抹除后按未同意处理）
-            Run(report, "加密存档（全部账号）", () => Save.SaveManager.Instance.DeleteAllSaves());
-            Run(report, "PlayerPrefs", () => Save.SaveManager.Instance.DeleteAllPrefs());
-
-            // 4. 安全存储（登录令牌等机密）：经统一入口 SecureStorage.DeleteAll 抹除，覆盖硬件级
-            //    Keychain/Keystore 后端；否则残留会话令牌可被下次冷启动静默恢复，等同「没删干净」。默认
-            //    PlayerPrefs 后端虽已被上一步波及，但仍显式走入口，保证注入自定义后端时同样彻底。后端未实现
-            //    ISecureStorageBulkErase 时该入口抛异常，被 Run 捕获后如实计入失败项（不静默漏删）。
-            Run(report, "安全存储（凭证/令牌）", () => Security.SecureStorage.DeleteAll());
+            Run(report, "加密存档（全部账号）", deleteSaves);
+            Run(report, "PlayerPrefs", deletePrefs);
+            Run(report, "安全存储（凭证/令牌）", deleteSecrets);
 
             // 5. 遥测残留：崩溃记录、启动指标快照
             // 崩溃记录有两份：活动文件与上报快照（上报失败或进程中途被杀会留下快照），两份都要删。
             Run(report, "崩溃记录", () =>
             {
-                DeleteFile("crash_reports.jsonl");
-                DeleteFile("crash_reports.jsonl.uploading");
+                DeleteFile(root, "crash_reports.jsonl");
+                DeleteFile(root, "crash_reports.jsonl.uploading");
             });
-            Run(report, "启动指标快照", () => DeleteFile("launch_metrics_last.json"));
+            Run(report, "启动指标快照", () => DeleteFile(root, "launch_metrics_last.json"));
 
-            // 6. 文件日志（可能含 userId 等标识）：先停写再删目录
+            // 6. 文件日志与诊断导出包（可能含 userId、堆栈等敏感标识）：先停写再删目录
             Run(report, "文件日志", () =>
             {
-                GameLog.Shutdown();
-                string logDir = Path.Combine(Application.persistentDataPath, "Logs");
+                stopLogging();
+                string logDir = Path.Combine(root, "Logs");
                 if (Directory.Exists(logDir))
                     Directory.Delete(logDir, recursive: true);
+
+                string dumpDir = Path.Combine(root, "LogDumps");
+                if (Directory.Exists(dumpDir))
+                    Directory.Delete(dumpDir, recursive: true);
             });
 
             foreach (EraseEntry entry in report)
@@ -123,9 +121,9 @@ namespace Framework.Core.Privacy
             }
         }
 
-        private static void DeleteFile(string persistentRelativePath)
+        private static void DeleteFile(string root, string persistentRelativePath)
         {
-            string path = Path.Combine(Application.persistentDataPath, persistentRelativePath);
+            string path = Path.Combine(root, persistentRelativePath);
             if (File.Exists(path))
                 File.Delete(path);
         }

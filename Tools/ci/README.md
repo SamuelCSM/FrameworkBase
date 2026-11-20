@@ -78,15 +78,12 @@ CI 只发醒目告警不阻断，属于引导期的显式豁免，不是门禁�
 
 ## 云端正式发布（release.yml）
 
-正式产物只允许由 `.github/workflows/release.yml`（workflow_dispatch）生成：
+手动触发 release.yml。对应平台的自托管 runner 使用标签 `frameworkbase-release` 和平台名（如 `Android`）。发布机需要已激活的项目版本 Unity，`UNITY_EDITOR_PATH` 指向原生编辑器。工作流安装 Python 3.12，发布机 PATH 提供 Git 和 OpenSSL。
 
-- 入口固定为 `ReleaseBatchEntry.PublishHotUpdateForBuilder` / `BuildFullPackageForBuilder`，
-  失败以 BuildFailedException 上抛，不依赖 batchmode 退出码；
-- job 绑定 GitHub Environment（dev/qa/prod）：prod 在 Settings → Environments 配置
-  Required reviewers 即形成发布审批；签名私钥用环境 Secret
-  `MANIFEST_PRIVATE_KEY_XML_BASE64` 注入，按环境隔离；
-- 发布 staging 与 ledger 台账整体作为 workflow artifact 归档 90 天，可回答
-  “谁在哪个 Commit 用什么配置发布了哪些产物”。
+- GitHub Environment 的 Secret `MANIFEST_PRIVATE_KEY_XML_BASE64` 供签名使用。Variable `RELEASE_PUBLIC_KEY_PEM` 配置与目标客户端信任根对应的 PEM 公钥。生产环境按项目规则配置审批。
+- `RELEASE_UPLOAD_ROOT` 指向 checkout 外的持久化挂载目录，包含各环境的子目录。发布前脚本写入一次性探针，经对应 ReleaseProfile 的 HTTPS BaseUrl 读回。切换指针后，脚本重新从 HTTPS 入口验签指针和清单，并比对实际载荷摘要。BuildOnly 仅生成候选产物。Windows/Linux 的桌面包以 ZIP 交付，冒烟测试从该 ZIP 解包并启动。
+- 整包构建成功后，烟测启动本次构建 GUID 对应的 Player。Android runner 配置 adb 和专用测试设备（多设备时设 `ANDROID_SERIAL`），测试 AAB 时设 `BUNDLETOOL_JAR`。iOS runner 配置 Xcode、签名和 `IOS_DEVICE_ID`。桌面 runner 需能运行对应平台 Player。成功报告随不可变版本目录归档，包含 commit、releaseId、buildGuid 和启动 runId。
+- 同一个 releaseId 晋级失败后可以重试。台账与源发行一致时复用已完成的不可变目录；已激活的同一发行保留原指针历史。Catalog 的目标 URL 和签名随环境重新生成，Bundle 和代码按源台账逐字节核验。
 
 ## 发布演练（release-rehearsal.ps1）
 

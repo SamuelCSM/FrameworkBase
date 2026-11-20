@@ -9,7 +9,7 @@
 #      → 准入（平台/渠道映射）→ 逐文件校验 → 事务槽安装确认 + 三个故障注入。
 #
 # v1 约束：不含真实网络跳（客户端按不可变相对路径直接读 uploadRoot）；
-#          只发代码热更（仓库 Addressables 组为空，-publishResource 待有真实远程资源后开启）。
+#          同时构建 RefData 远程组和代码，校验资源随 releaseId 晋级与回滚。
 #
 # 用法（工程须先关闭 Unity 编辑器）：
 #   .\Tools\ci\release-rehearsal.ps1 [-UnityPath <Unity.exe>] [-KeepArtifacts]
@@ -122,9 +122,9 @@ function Invoke-Publish([int]$codeVersion, [string]$releaseId, [string]$logName)
         "-releaseEnv", "dev",
         "-buildTarget", "Win64",
         "-appVersion", $appVersion,
-        "-resourceVersion", "1",
+        "-resourceVersion", "$codeVersion",
         "-codeVersion", "$codeVersion",
-        "-publishResource", "false",
+        "-publishResource", "true",
         "-publishCode", "true",
         "-uploadRoot", $uploadRoot,
         "-allowDirtyRelease"
@@ -185,7 +185,7 @@ foreach ($required in @("version.json", "version.json.sig", "current.json", "cur
     BaseUrl                   = $devProfile.BaseUrl
     ChannelRelative           = $channelRelative
     AppVersion                = $appVersion
-    ResourceVersion           = 1
+    ResourceVersion           = 2
     CodeVersion               = 2   # 回滚后激活 release 的代码版本
     ExpectedActiveReleaseId   = $releaseIdV2
     ExpectedPreviousReleaseId = $releaseIdV3

@@ -43,6 +43,9 @@ jobs:
         shell: pwsh
         run: ./Tools/ci/check-workflows.ps1
 
+      - name: HTTPS 发布回读与失败路径回归
+        run: python3 -B Tools/ci/test_release_delivery.py
+
   reproducibility:
     name: 干净副本可复现性预检
     runs-on: ubuntu-latest

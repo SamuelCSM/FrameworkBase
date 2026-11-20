@@ -53,7 +53,8 @@ namespace Framework.Tests
         /// <summary>构造一个签名信封文本。</summary>
         private string BuildEnvelope(string keyId, string payload, long expiresAt = 0, bool corruptSignature = false)
         {
-            string signature = UpdateSecurity.SignManifest(Encoding.UTF8.GetBytes(payload), _privateKeyXml);
+            byte[] signingBytes = RemoteConfigSignature.BuildSigningBytes(keyId, expiresAt, payload);
+            string signature = UpdateSecurity.SignManifest(signingBytes, _privateKeyXml);
             if (corruptSignature)
             {
                 byte[] raw = Convert.FromBase64String(signature);
@@ -68,6 +69,37 @@ namespace Framework.Tests
                 Payload = payload,
                 ExpiresAtUnixSeconds = expiresAt,
             }, false);
+        }
+
+        [Test]
+        public void 双签信封_同一响应供两代验签_新客户端拒绝降级和篡改()
+        {
+            TrustKey("k1");
+            var envelope = RemoteConfigSignature.CreateSignedEnvelope("k1", 500, Payload,
+                bytes => UpdateSecurity.SignManifest(bytes, _privateKeyXml));
+            string raw = JsonSerializers.Shared.ToJson(envelope, false);
+            var legacy = JsonSerializers.Shared.FromJson<LegacyEnvelope>(raw);
+            Assert.AreEqual("k1", legacy.KeyId);
+            Assert.AreEqual(500, legacy.ExpiresAtUnixSeconds);
+            Assert.IsTrue(UpdateSecurity.VerifyManifestSignature(Encoding.UTF8.GetBytes(legacy.Payload),
+                legacy.Signature, _publicKeyXml));
+            Assert.IsTrue(RemoteConfigSignature.TryUnwrap(raw, _config, 499, out var payload, out _));
+            Assert.AreEqual(Payload, payload);
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(raw, _config, 501, out _, out _));
+            envelope.ExpiresAtUnixSeconds = 0;
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(JsonSerializers.Shared.ToJson(envelope, false),
+                _config, 501, out _, out _));
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(JsonSerializers.Shared.ToJson(legacy, false),
+                _config, 499, out _, out _), "删除元数据签名后，旧载荷签名不能通过新版校验");
+        }
+
+        [Serializable]
+        private class LegacyEnvelope
+        {
+            public string KeyId = string.Empty;
+            public long ExpiresAtUnixSeconds = 0;
+            public string Signature = string.Empty;
+            public string Payload = string.Empty;
         }
 
         [Test]
@@ -139,6 +171,47 @@ namespace Framework.Tests
             Assert.IsFalse(RemoteConfigSignature.TryUnwrap(envelope, _config, 1000, out _, out string reject));
             StringAssert.Contains("过期", reject);
             Assert.IsTrue(RemoteConfigSignature.TryUnwrap(envelope, _config, 499, out _, out _), "未到期应通过");
+        }
+
+        [Test]
+        public void 篡改过期时间延长有效期_签名校验拒绝()
+        {
+            TrustKey("k1");
+            string envelope = BuildEnvelope("k1", Payload, expiresAt: 500);
+            string tamperedNeverExpire = envelope.Replace("\"ExpiresAtUnixSeconds\":500", "\"ExpiresAtUnixSeconds\":0");
+            string tamperedFuture = envelope.Replace("\"ExpiresAtUnixSeconds\":500", "\"ExpiresAtUnixSeconds\":999999");
+
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(tamperedNeverExpire, _config, 1000, out _, out string reject0));
+            StringAssert.Contains("签名不匹配", reject0);
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(tamperedFuture, _config, 1000, out _, out string rejectFuture));
+            StringAssert.Contains("签名不匹配", rejectFuture);
+        }
+
+        [Test]
+        public void 负数过期时间_拒绝()
+        {
+            TrustKey("k1");
+            string envelope = BuildEnvelope("k1", Payload, expiresAt: 500)
+                .Replace("\"ExpiresAtUnixSeconds\":500", "\"ExpiresAtUnixSeconds\":-1");
+
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(envelope, _config, 100, out _, out string reject));
+            StringAssert.Contains("过期时间非法", reject);
+        }
+
+        [Test]
+        public void 同公钥下篡改KeyId_签名校验拒绝()
+        {
+            _config.RemoteConfigPublicKeys = new[]
+            {
+                new UpdateManifestPublicKeyEntry { KeyId = "k1", PublicKeyXml = _publicKeyXml },
+                new UpdateManifestPublicKeyEntry { KeyId = "k2", PublicKeyXml = _publicKeyXml },
+            };
+
+            string envelope = BuildEnvelope("k1", Payload, expiresAt: 500)
+                .Replace("\"KeyId\":\"k1\"", "\"KeyId\":\"k2\"");
+
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(envelope, _config, 100, out _, out string reject));
+            StringAssert.Contains("签名不匹配", reject);
         }
     }
 }

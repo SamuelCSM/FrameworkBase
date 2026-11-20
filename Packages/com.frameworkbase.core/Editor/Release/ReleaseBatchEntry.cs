@@ -240,11 +240,11 @@ namespace Framework.Editor.Release
                     StreamingDbPath = Get(args, "streamingDbPath", "Assets/StreamingAssets/RefData/config.db"),
                     OverwriteTables = GetBool(args, "overwriteTables", true),
                     EnableValidation = GetBool(args, "enableValidation", true),
-                    RequireHealthyTelemetry = GetBool(args, "requireHealthyTelemetry", true),
                     BuildOutputPath = Require(args, "buildOutput"),
                     Log = message => UnityEngine.Debug.Log("[ReleaseBatch] " + message),
                 };
 
+                HybridCLRBuildSetup.EnsureInstalled();
                 var steps = new List<IReleaseStep>
                 {
                     new HotUpdateReleaseSteps.ValidateReleaseEnvironment(),
@@ -255,6 +255,7 @@ namespace Framework.Editor.Release
                     new FullPackageReleaseSteps.SyncStreamingAssetsAndVerify(),
                     new FullPackageReleaseSteps.BuildPlayer(),
                     new ReleasePublishingSteps.StageFullPackageArtifact(),
+                    new FullPackageReleaseSteps.SmokeBuiltPlayer(),
                     new ReleasePublishingSteps.WriteReleaseLedger(),
                     new ReleasePublishingSteps.AtomicPublishArtifacts(),
                     new ReleasePublishingSteps.VerifyPublishedArtifacts(),

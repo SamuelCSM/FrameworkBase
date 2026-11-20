@@ -22,9 +22,10 @@ namespace Framework.Core
         // 所有框架组件列表
         private List<FrameworkComponent> _components = new List<FrameworkComponent>();
 
-        // 强制登出 / 玩家主动登出的清凭据编排订阅（进程级，退出时释放）。
+        // 强制登出 / 玩家主动登出的清凭据编排订阅与隐私同意订阅（进程级，退出时释放）。
         private IDisposable _forceLogoutSub;
         private IDisposable _playerLogoutSub;
+        private EventSubscription _privacyConsentSub;
 
         // 应用主状态机（Login ⇄ InGame）：登录、业务接管、登出拆卸、回登录全部由它串行编排。
         private AppFlow _appFlow;
@@ -602,8 +603,9 @@ namespace Framework.Core
         private void InitializeManagers()
         {
             // 崩溃回捞最早挂接：后续任何 Manager 初始化抛出的未捕获异常也能落盘；
-            // 积压记录的上报在全部 Manager 就绪后异步尝试（端点未配置时仅本地缓存）。
-            Telemetry.CrashReporter.Install();
+            // 按隐私同意状态决定是否立即读取设备标识与启动原生出网 SDK，未同意时延迟至同意达成后激活。
+            bool outboundAllowed = Privacy.PrivacyConsent.IsOutboundDataAllowed();
+            Telemetry.CrashReporter.Install(outboundAllowed);
 
             // 存档密钥的项目级 Salt 由配置驱动，在此一次性应用——必须早于任何读写存档。
             // 做成配置而非"项目自己记得调 SetSaveSalt"：后者漏掉不会报错，只会让同设备上的
@@ -650,11 +652,31 @@ namespace Framework.Core
             // 上一次运行留下的崩溃记录：后台尝试上报（不阻塞启动，失败静默保留下次再试）。
             // 上报端点由后端自读（默认后端读 AppConfig.CrashReportUrl，原生后端走自身管道）。
             // 同意闸门要求同意而尚未同意时不出网：崩溃记录带 userId 与设备维度，属"同意后才能上报"的数据。
-            // 记录仍会继续落盘，同意达成后由业务再次调用 TryUploadPendingAsync 补报。
+            // 订阅 PrivacyConsentChanged，一旦用户完成同意即激活延迟的原生崩溃后端并尝试补报积压记录。
             if (Privacy.PrivacyConsent.IsOutboundDataAllowed())
+            {
                 Telemetry.CrashReporter.TryUploadPendingAsync().Forget();
+            }
             else
-                GameLog.Log("[GameEntry] 隐私同意未完成，暂不上报积压崩溃记录（同意后由业务触发补报）");
+            {
+                GameLog.Log("[GameEntry] 隐私同意未完成，暂不启动原生崩溃出网与补报（同意后自动激活）");
+            }
+
+            if (Event != null)
+            {
+                _privacyConsentSub = Event.Subscribe<int>(
+                    GameMessage.PrivacyConsentChanged,
+                    version =>
+                    {
+                        if (version <= 0 || !Privacy.PrivacyConsent.IsOutboundDataAllowed())
+                        {
+                            Telemetry.CrashReporter.NotifyOutboundTelemetryRevoked();
+                            return;
+                        }
+                        Telemetry.CrashReporter.NotifyOutboundTelemetryAllowed();
+                        Telemetry.CrashReporter.TryUploadPendingAsync().Forget();
+                    });
+            }
 
             // 内置调试命令（help/version/loglevel/perfhud 等安全项）；业务命令由业务侧自行注册。
             // GM 命令使用审计：每次执行尝试转发埋点 + 崩溃面包屑（命令常是复现路径的关键线索）。
@@ -792,8 +814,10 @@ namespace Framework.Core
                 Sdk.OnSessionInvalidated -= OnSdkSessionInvalidated;
             _forceLogoutSub?.Dispose();
             _playerLogoutSub?.Dispose();
+            _privacyConsentSub?.Unsubscribe();
             _forceLogoutSub = null;
             _playerLogoutSub = null;
+            _privacyConsentSub = null;
 
             // 先逆序拆中间层模块（引导/红点运行器由各模块 Dispose 释放），再拆其依赖的 L1 Target 目录。
             Modules?.DisposeAll();

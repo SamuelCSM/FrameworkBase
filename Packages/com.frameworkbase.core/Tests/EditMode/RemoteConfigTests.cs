@@ -1,5 +1,7 @@
 using System.Collections.Generic;
+using System.IO;
 using Cysharp.Threading.Tasks;
+using Framework.Core;
 using Framework.HotUpdate;
 using Framework.RemoteConfig;
 using NUnit.Framework;
@@ -14,13 +16,15 @@ namespace Framework.Tests
     {
         private RemoteConfigManager _config;
         private FakeBackend _backend;
+        private string _root;
 
         [SetUp]
         public void SetUp()
         {
             _config = new RemoteConfigManager();
-            _config.OnInit();
-            _config.ClearCache(); // 清掉可能存在的历史磁盘缓存，保证用例初态确定
+            _root = Path.Combine(Path.GetTempPath(), "FrameworkRemoteConfig-" + System.Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_root);
+            _config.Initialize(_root);
             _backend = new FakeBackend();
             _config.SetBackend(_backend);
         }
@@ -30,6 +34,7 @@ namespace Framework.Tests
         {
             _config.ClearCache(); // 不让用例缓存污染下次运行
             _config.OnShutdown();
+            Directory.Delete(_root, true);
         }
 
         private static T Wait<T>(UniTask<T> task) => task.GetAwaiter().GetResult();
@@ -143,11 +148,54 @@ namespace Framework.Tests
 
             // 模拟下次启动：新实例 OnInit 应从磁盘缓存加载 last-known-good
             var next = new RemoteConfigManager();
-            next.OnInit();
+            next.Initialize(_root);
             Assert.IsTrue(next.HasRemoteValues, "缓存应在下次启动加载");
             Assert.IsFalse(next.FetchedThisSession, "缓存值不算本会话拉取");
             Assert.AreEqual("cached_value", next.GetString("cached_key"));
             next.ClearCache();
+        }
+
+        [Test]
+        public void 签名配置升级_旧缓存回退默认_拉取双签后重启仍生效()
+        {
+            var config = UnityEngine.ScriptableObject.CreateInstance<AppConfigAsset>();
+            var cache = typeof(AppConfig).GetField("_cached",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var previous = cache.GetValue(null);
+            try
+            {
+                using var rsa = new System.Security.Cryptography.RSACryptoServiceProvider(2048);
+                config.RemoteConfigPublicKeys = new[]
+                {
+                    new UpdateManifestPublicKeyEntry { KeyId = "k", PublicKeyXml = rsa.ToXmlString(false) }
+                };
+                cache.SetValue(null, config);
+                string privateKey = rsa.ToXmlString(true);
+                var envelope = RemoteConfigSignature.CreateSignedEnvelope("k", 0, "{\"speed\":37}",
+                    bytes => UpdateSecurity.SignManifest(bytes, privateKey));
+                _backend.Payload = Serialization.JsonSerializers.Shared.ToJson(envelope, false);
+                envelope.MetadataSignature = null;
+                File.WriteAllText(Path.Combine(_root, "remote_config_cache.json"),
+                    Serialization.JsonSerializers.Shared.ToJson(envelope, false));
+                UnityEngine.TestTools.LogAssert.Expect(UnityEngine.LogType.Error,
+                    new System.Text.RegularExpressions.Regex("缓存签名校验失败"));
+
+                var upgraded = new RemoteConfigManager();
+                upgraded.Initialize(_root);
+                Assert.AreEqual(7, upgraded.GetInt("speed", 7));
+                upgraded.SetBackend(_backend);
+                Assert.IsTrue(Wait(upgraded.FetchAndActivateAsync()));
+                Assert.AreEqual(37, upgraded.GetInt("speed"));
+
+                var restarted = new RemoteConfigManager();
+                restarted.Initialize(_root);
+                Assert.AreEqual(37, restarted.GetInt("speed"));
+            }
+            finally
+            {
+                cache.SetValue(null, previous);
+                UnityEngine.Object.DestroyImmediate(config);
+            }
         }
 
         // ── 功能开关 ─────────────────────────────────────────────────────────

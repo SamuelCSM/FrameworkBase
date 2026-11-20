@@ -369,6 +369,20 @@ namespace Framework.Tests
         });
 
         [UnityTest]
+        public IEnumerator 写档途中删除无关类型或无关槽位_不误删在途存档() => UniTask.ToCoroutine(async () =>
+        {
+            UniTask writing = SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "keep", coins = 77 }, slot: 0);
+            SaveManager.Instance.DeleteSave<Duplicate.ProfileSave>(slot: 0);
+            SaveManager.Instance.DeleteSave<ProfileSave>(slot: 1);
+            await writing;
+
+            Assert.IsTrue(SaveManager.Instance.HasSave<ProfileSave>(slot: 0), "删除无关类型/槽位不得误删正在写入的存档");
+            var loaded = await SaveManager.Instance.LoadAsync<ProfileSave>(slot: 0);
+            Assert.AreEqual("keep", loaded.nickname);
+            Assert.AreEqual(77, loaded.coins);
+        });
+
+        [UnityTest]
         public IEnumerator 读写完成后_档案锁字典不残留条目() => UniTask.ToCoroutine(async () =>
         {
             for (int slot = 0; slot < 5; slot++)

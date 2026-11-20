@@ -1,6 +1,10 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Security.Cryptography;
+using Framework.HotUpdate;
+using UnityEditor;
+using UnityEngine;
 using Framework.Editor.Release;
 using NUnit.Framework;
 
@@ -43,6 +47,78 @@ namespace Framework.Tests
         {
             string storeRoot = Path.Combine(_root, "store");
             return new LocalFileSystemReleaseStore(storeRoot);
+        }
+
+        [Test]
+        public void 资源晋级_签名失败及提交后中断均可用相同发行号重试()
+        {
+            using var rsa = new RSACryptoServiceProvider(2048);
+            rsa.PersistKeyInCsp = false;
+            const string variable = "FRAMEWORKBASE_MANIFEST_PRIVATE_KEY_XML_BASE64";
+            string previousKey = Environment.GetEnvironmentVariable(variable);
+            try
+            {
+                string key = Convert.ToBase64String(Encoding.UTF8.GetBytes(rsa.ToXmlString(true)));
+                Environment.SetEnvironmentVariable(variable, key);
+                string id = Guid.NewGuid().ToString("N");
+                string relative = "releases/1.0/" + id;
+                string resources = relative + "/addressables/Android/";
+                string sourceRoot = Path.Combine(_root, "dev/android/default");
+                var source = ReleaseProfileStore.TryLoad("dev", out _);
+                string sourceUrl = source.BaseUrl.TrimEnd('/') + "/dev/android/default/" + resources;
+                string catalog = Path.Combine(sourceRoot, resources, "catalog_demo.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(catalog));
+                File.WriteAllText(catalog, "{\"m_InternalIds\":[\"" + sourceUrl + "test.bundle\"]}");
+                File.WriteAllText(Path.Combine(sourceRoot, resources, "test.bundle"), "bundle-contents");
+                var store = new LocalFileSystemReleaseStore(sourceRoot);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var manifest = new UpdateInfo
+                {
+                    ManifestId = id, KeyId = source.SigningKeyRef, Platform = "android", Channel = "default",
+                    ManifestVersion = FrameworkRuntimeInfo.UpdateManifestVersion, AppVersion = "1.0",
+                    IssuedAtUnixSeconds = now, ExpiresAtUnixSeconds = now + 1000, ResourceVersion = 2, CodeVersion = 1,
+                    ResourceCatalog = new ResourceCatalogFile { RelativePath = resources + "catalog_demo.json",
+                        FileName = "catalog_demo.json", SHA256 = store.ComputeSha256(resources + "catalog_demo.json"),
+                        Size = new FileInfo(catalog).Length },
+                };
+                var context = new ReleaseContext { ServerDataDir = sourceRoot, ReleaseId = id,
+                    AppVersion = "1.0", ReleaseDirRelative = relative, Profile = source,
+                    BuildTarget = BuildTarget.Android, PublishResource = true, ManifestJson = ReleaseManifestWriter.ToJson(manifest) };
+                new HotUpdateReleaseSteps.WriteAndSignManifest().Execute(context);
+                new ReleasePublishingSteps.WriteReleaseLedger().Execute(context);
+                var target = new ReleaseContext { EnvironmentName = "qa", BuildTarget = BuildTarget.Android,
+                    Profile = new ReleaseProfile { BaseUrl = "https://qa.test", SigningKeyRef = "qa-key", UploadRoot = _root },
+                    PublishScopeRelative = "qa/android/default", Channel = "default" };
+                string targetRoot = Path.Combine(_root, target.PublishScopeRelative);
+                string final = Path.Combine(targetRoot, relative);
+                Environment.SetEnvironmentVariable(variable, "invalid-key");
+                Assert.Throws<InvalidOperationException>(() => ReleasePublishingSteps.ExecutePromote(target, "dev", id));
+                Assert.IsFalse(Directory.Exists(final));
+                Environment.SetEnvironmentVariable(variable, key);
+                Directory.CreateDirectory(final);
+                File.WriteAllText(Path.Combine(final, "partial"), "旧版本失败后遗留");
+                // 让别名提交失败，覆盖最终目录已原子就位、指针还未切换的第二种重试窗口。
+                string obstacle = Path.Combine(targetRoot, "version.json.sig");
+                Directory.CreateDirectory(obstacle);
+                Assert.Throws<IOException>(() => ReleasePublishingSteps.ExecutePromote(target, "dev", id));
+                Assert.IsTrue(Directory.Exists(final));
+                Assert.IsFalse(File.Exists(Path.Combine(final, "partial")));
+                Assert.AreEqual(1, Directory.GetDirectories(targetRoot, ".incomplete-*").Length);
+                Assert.IsFalse(File.Exists(Path.Combine(targetRoot, "current.json")));
+                Directory.Delete(obstacle);
+                ReleasePublishingSteps.ExecutePromote(target, "dev", id);
+                string pointer = File.ReadAllText(Path.Combine(targetRoot, "current.json"));
+                Assert.AreEqual(id, JsonUtility.FromJson<CurrentPointer>(pointer).ReleaseId);
+                var promoted = JsonUtility.FromJson<UpdateInfo>(File.ReadAllText(Path.Combine(final, "version.json")));
+                string targetCatalog = Path.Combine(targetRoot, promoted.ResourceCatalog.RelativePath);
+                StringAssert.Contains("https://qa.test/qa/android/default/" + resources, File.ReadAllText(targetCatalog));
+                Assert.AreEqual("bundle-contents", File.ReadAllText(Path.Combine(final, "addressables/Android/test.bundle")));
+                Assert.AreEqual(new LocalFileSystemReleaseStore(targetRoot).ComputeSha256(promoted.ResourceCatalog.RelativePath),
+                    promoted.ResourceCatalog.SHA256);
+                ReleasePublishingSteps.ExecutePromote(target, "dev", id);
+                Assert.AreEqual(pointer, File.ReadAllText(Path.Combine(targetRoot, "current.json")));
+            }
+            finally { Environment.SetEnvironmentVariable(variable, previousKey); }
         }
 
         // ── 不可变写入 ────────────────────────────────────────────────────────

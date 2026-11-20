@@ -122,7 +122,7 @@ namespace Framework.Core
                 var step1 = LaunchTelemetryHelper.BeginPhaseMetric(runMetric, LaunchPhase.LocalVersionLoad, "step01_local_version_load");
                 loading.SetStatus(Language.GetOrDefault("#1_launch_reading_version", "正在读取版本信息..."));
                 loading.SetProgress(0.05f);
-                var localVersion = HotUpdate.VersionManager.GetLocalVersion();
+                var localVersion = await HotUpdate.VersionManager.GetLocalVersionAsync();
                 loading.SetVersion(
                     localVersion.AppVersion,
                     localVersion.ResourceVersion,
@@ -208,13 +208,21 @@ namespace Framework.Core
                 }
                 // 灰度放量闸门：version.json 携带 GrayPercent 且本机未命中分桶时，按"无更新"继续
                 // （version.json 已经过验签，灰度字段可信；放量上调后本机自动纳入）。
+                // 仅当灰度处于 (0, 100) 且隐私同意允许读取设备标识时才访问 deviceUniqueIdentifier，避免合规前采集硬件标识。
                 bool grayMiss = false;
                 if (serverVersion != null &&
-                    !HotUpdate.VersionManager.IsDeviceInGrayRollout(serverVersion, SystemInfo.deviceUniqueIdentifier))
+                    serverVersion.GrayPercent > 0 &&
+                    serverVersion.GrayPercent < 100)
                 {
-                    GameLog.Log($"[LaunchFlow] Step 3  灰度放量 {serverVersion.GrayPercent}% 未命中本机，按无更新继续");
-                    grayMiss = true;
-                    serverVersion = null;
+                    string grayDeviceId = Privacy.PrivacyConsent.IsOutboundDataAllowed()
+                        ? SystemInfo.deviceUniqueIdentifier
+                        : string.Empty;
+                    if (!HotUpdate.VersionManager.IsDeviceInGrayRollout(serverVersion, grayDeviceId))
+                    {
+                        GameLog.Log($"[LaunchFlow] Step 3  灰度放量 {serverVersion.GrayPercent}% 未命中本机，按无更新继续");
+                        grayMiss = true;
+                        serverVersion = null;
+                    }
                 }
 
                 LaunchTelemetryHelper.EndPhaseMetric(step3, true, serverVersion == null

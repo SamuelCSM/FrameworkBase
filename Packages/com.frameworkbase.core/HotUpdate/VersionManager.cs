@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
+using Cysharp.Threading.Tasks;
 using Framework.Serialization;
 using Framework.Storage;
 using UnityEngine;
@@ -247,6 +249,9 @@ namespace Framework.HotUpdate
             if (percent <= 0 || percent >= 100)
                 return true;
 
+            if (string.IsNullOrWhiteSpace(deviceId) || deviceId == SystemInfo.unsupportedIdentifier)
+                return false;
+
             string salt = $"{deviceId}:{serverVersion.AppVersion}:{serverVersion.ResourceVersion}:{serverVersion.CodeVersion}:gray";
             return StableHash.Bucket(salt) < percent;
         }
@@ -376,13 +381,93 @@ namespace Framework.HotUpdate
             return isCompatible;
         }
         
+        /// <summary>出厂 <c>StreamingAssets/version.json</c> 的内存缓存；启动异步加载后供同步入口复用。</summary>
+        private static bool _packagedVersionLoaded;
+        private static string _cachedPackagedAppVersion;
+        private static UpdateInfo _cachedPackagedVersion;
+
         /// <summary>
-        /// 获取当前本地版本信息
+        /// 可选的包内版本异步读取器覆盖入口，默认走 <see cref="StreamingAssetsBytesReader.ReadAsync"/>。
+        /// 仅用于测试注入，模拟 Android APK 内异步读取 <c>StreamingAssets/version.json</c> 的行为。
         /// </summary>
-        /// <returns>本地版本信息</returns>
+        internal static Func<string, UniTask<byte[]>> PackagedVersionBytesReader;
+
+        /// <summary>清空出厂版本内存缓存（测试隔离用）。</summary>
+        internal static void ClearPackagedVersionCache()
+        {
+            _packagedVersionLoaded = false;
+            _cachedPackagedAppVersion = null;
+            _cachedPackagedVersion = null;
+        }
+
+        /// <summary>
+        /// 异步获取当前本地版本信息（兼容 Android APK 内 <c>StreamingAssets</c> 异步读取）。
+        /// 首次调用会经 <see cref="StreamingAssetsBytesReader"/> 加载出厂 <c>version.json</c> 并缓存，
+        /// 后续同步调用 <see cref="GetLocalVersion"/> 可直接复用该出厂基线。
+        /// </summary>
+        /// <returns>合并出厂基线、持久化资源版本与活动代码槽后的本地有效版本信息。</returns>
+        public static async UniTask<UpdateInfo> GetLocalVersionAsync()
+        {
+            await EnsurePackagedVersionLoadedAsync();
+            return BuildLocalVersion(_cachedPackagedAppVersion == Application.version
+                ? CloneUpdateInfo(_cachedPackagedVersion)
+                : null);
+        }
+
+        /// <summary>
+        /// 获取当前本地版本信息。
+        /// 若启动阶段已调用过 <see cref="GetLocalVersionAsync"/>，则直接复用已缓存的出厂基线；
+        /// 否则在非 Android APK 环境下同步读取 <c>StreamingAssets/version.json</c> 兜底。
+        /// </summary>
+        /// <returns>本地有效版本信息。</returns>
         public static UpdateInfo GetLocalVersion()
         {
-            UpdateInfo packaged = ReadPackagedVersion() ?? new UpdateInfo
+            UpdateInfo packaged = _packagedVersionLoaded &&
+                                  string.Equals(_cachedPackagedAppVersion, Application.version, StringComparison.Ordinal)
+                ? CloneUpdateInfo(_cachedPackagedVersion)
+                : ReadPackagedVersionSync();
+
+            return BuildLocalVersion(packaged);
+        }
+
+        /// <summary>确保包内出厂 <c>version.json</c> 已异步加载并缓存到内存。</summary>
+        private static async UniTask EnsurePackagedVersionLoadedAsync()
+        {
+            string currentAppVersion = Application.version;
+            if (_packagedVersionLoaded &&
+                string.Equals(_cachedPackagedAppVersion, currentAppVersion, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            UpdateInfo parsed = null;
+            try
+            {
+                Func<string, UniTask<byte[]>> reader = PackagedVersionBytesReader ?? StreamingAssetsBytesReader.ReadAsync;
+                byte[] bytes = await reader("version.json");
+                if (bytes != null && bytes.Length > 0)
+                {
+                    string json = Encoding.UTF8.GetString(bytes);
+                    parsed = JsonSerializers.Shared.FromJson<UpdateInfo>(json);
+                }
+            }
+            catch (Exception ex)
+            {
+                GameLog.Error($"[VersionManager] 异步读取出厂版本文件失败：{ex.Message}");
+            }
+
+            if (parsed == null) return;
+            _cachedPackagedVersion = parsed;
+            _cachedPackagedAppVersion = currentAppVersion;
+            _packagedVersionLoaded = true;
+        }
+
+        /// <summary>基于出厂版本基线，叠加持久化资源版本与已验证活动代码槽构造本地有效版本。</summary>
+        /// <param name="packagedBaseline">出厂版本基线副本，为空时使用默认初始版本。</param>
+        /// <returns>本地有效版本信息。</returns>
+        private static UpdateInfo BuildLocalVersion(UpdateInfo packagedBaseline)
+        {
+            UpdateInfo packaged = packagedBaseline ?? new UpdateInfo
             {
                 AppVersion = Application.version,
                 ResourceVersion = 1,
@@ -427,7 +512,9 @@ namespace Framework.HotUpdate
             return packaged;
         }
 
-        private static UpdateInfo ReadPackagedVersion()
+        /// <summary>同步读取包内出厂 <c>version.json</c>（仅用于未预热异步缓存时的桌面/iOS/Editor 兜底）。</summary>
+        /// <returns>解析后的出厂版本；文件不存在或解析失败返回 null。</returns>
+        private static UpdateInfo ReadPackagedVersionSync()
         {
             string streamingPath = System.IO.Path.Combine(Application.streamingAssetsPath, "version.json");
             if (!FileStorages.Shared.FileExists(streamingPath))
@@ -442,6 +529,38 @@ namespace Framework.HotUpdate
                 GameLog.Error($"[VersionManager] 读取出厂版本文件失败：{ex.Message}");
                 return null;
             }
+        }
+
+        /// <summary>复制出厂版本基础字段，防止调用方修改返回对象污染内存缓存。</summary>
+        /// <param name="source">源出厂版本对象。</param>
+        /// <returns>新的副本；<paramref name="source"/> 为 null 时返回 null。</returns>
+        private static UpdateInfo CloneUpdateInfo(UpdateInfo source)
+        {
+            if (source == null)
+                return null;
+
+            return new UpdateInfo
+            {
+                ManifestVersion = source.ManifestVersion,
+                ManifestId = source.ManifestId,
+                IssuedAtUnixSeconds = source.IssuedAtUnixSeconds,
+                ExpiresAtUnixSeconds = source.ExpiresAtUnixSeconds,
+                KeyId = source.KeyId,
+                Platform = source.Platform,
+                Channel = source.Channel,
+                MinFrameworkVersion = source.MinFrameworkVersion,
+                AppVersion = source.AppVersion,
+                ResourceVersion = source.ResourceVersion,
+                CodeVersion = source.CodeVersion,
+                ForceUpdate = source.ForceUpdate,
+                MinCompatibleVersion = source.MinCompatibleVersion,
+                PatchFiles = new List<PatchFile>(),
+                ResourceCatalog = source.ResourceCatalog,
+                Description = source.Description,
+                Type = source.Type,
+                UpdateUrl = source.UpdateUrl,
+                GrayPercent = source.GrayPercent,
+            };
         }
         
         /// <summary>

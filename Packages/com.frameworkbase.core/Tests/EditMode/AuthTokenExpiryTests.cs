@@ -1,6 +1,8 @@
+using System;
 using System.Text;
 using System.Threading;
 using Cysharp.Threading.Tasks;
+using Framework.Core;
 using Framework.Core.Auth;
 using Framework.Http;
 using NUnit.Framework;
@@ -77,6 +79,20 @@ namespace Framework.Tests
             {
                 AuthSession.Clear();
             }
+        }
+
+        [Test]
+        public void AuthErrorMapper_TimeoutWithOperationCanceledException_MapsToLoginTimeout()
+        {
+            Assert.AreEqual(
+                TelemetryErrorCodes.Auth.LoginTimeout,
+                AuthErrorMapper.MapException(new OperationCanceledException("timeout"), isTimeout: true),
+                "超时控制器触发的 OperationCanceledException 必须映射为 LoginTimeout");
+
+            Assert.AreEqual(
+                TelemetryErrorCodes.Auth.LoginCancelled,
+                AuthErrorMapper.MapException(new OperationCanceledException("manual"), isTimeout: false),
+                "非超时的手动取消应映射为 LoginCancelled");
         }
 
         private sealed class CannedHttpClient : IHttpClient

@@ -7,12 +7,19 @@ namespace Framework.Core.Auth
     /// <summary>统一错误码映射：异常/运行态 -> Auth 聚合错误码。</summary>
     public static class AuthErrorMapper
     {
+        /// <summary>
+        /// 将登录异常与超时标记映射为聚合遥测错误码。
+        /// 超时控制器触发时底层异步任务同样抛出 <see cref="OperationCanceledException"/>，因此优先判定超时。
+        /// </summary>
+        /// <param name="ex">登录链路捕获的异常。</param>
+        /// <param name="isTimeout">是否由登录超时控制器触发。</param>
+        /// <returns>聚合遥测错误码。</returns>
         public static string MapException(Exception ex, bool isTimeout)
         {
-            if (ex is OperationCanceledException)
-                return TelemetryErrorCodes.Auth.LoginCancelled;
             if (isTimeout)
                 return TelemetryErrorCodes.Auth.LoginTimeout;
+            if (ex is OperationCanceledException)
+                return TelemetryErrorCodes.Auth.LoginCancelled;
 
             string message = ex?.Message ?? string.Empty;
             if (message.IndexOf("network", StringComparison.OrdinalIgnoreCase) >= 0 ||

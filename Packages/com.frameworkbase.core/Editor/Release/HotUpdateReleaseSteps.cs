@@ -41,7 +41,7 @@ namespace Framework.Editor.Release
                 if (!ReleaseProfileGate.Validate(
                         profile,
                         UpdateManifestSigner.HasUsablePrivateKey,
-                        out string report))
+                        out string report, requireStore: ctx.Mode != ReleaseMode.BuildOnly))
                 {
                     ctx.Log(report);
                     throw new Exception("发布环境校验未通过：\n" + report);
@@ -97,9 +97,12 @@ namespace Framework.Editor.Release
                 // ADR-009：远程 Catalog 构建开关只在发布步骤内临时置真，finally 恢复——避免本地日常构建常开、
                 // 也避免 AddressableAssetSettings.asset 长期变更引冲突（工程资产里保持 BuildRemoteCatalog=0）。
                 bool oldBuildRemoteCatalog = settings.BuildRemoteCatalog;
-                string stagedBuildPath = Path.Combine(ctx.ServerDataDir, "addressables", "[BuildTarget]")
+                var oldCatalogBuild = settings.RemoteCatalogBuildPath;
+                var oldCatalogLoad = settings.RemoteCatalogLoadPath;
+                string resourceDirectory = ctx.ReleaseDirRelative + "/addressables/" + GetBuildTargetName(ctx.BuildTarget);
+                string stagedBuildPath = Path.Combine(ctx.ServerDataDir, resourceDirectory)
                     .Replace('\\', '/');
-                string stagedLoadPath = ctx.Profile.BaseUrl.TrimEnd('/') + "/addressables/[BuildTarget]";
+                string stagedLoadPath = ctx.Profile.BaseUrl.TrimEnd('/') + "/" + ctx.PublishScopeRelative + "/" + resourceDirectory;
 
                 try
                 {
@@ -108,6 +111,10 @@ namespace Framework.Editor.Release
                     profileSettings.SetValue(profileId, AddressableAssetSettings.kRemoteLoadPath, stagedLoadPath);
                     // ADR-009：必须产出远程 catalog，客户端才能 CheckForCatalogUpdates 检测到更新并对其验签。
                     // 该开关为 0 会静默断裂资源热更链：catalog 被烘进包，运行时永远查不到远程更新。
+                    settings.RemoteCatalogBuildPath = new ProfileValueReference();
+                    settings.RemoteCatalogBuildPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteBuildPath);
+                    settings.RemoteCatalogLoadPath = new ProfileValueReference();
+                    settings.RemoteCatalogLoadPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteLoadPath);
                     settings.BuildRemoteCatalog = true;
                     AddressableAssetSettings.BuildPlayerContent(out AddressablesPlayerBuildResult result);
                     if (!string.IsNullOrEmpty(result.Error))
@@ -118,20 +125,23 @@ namespace Framework.Editor.Release
                     profileSettings.SetValue(profileId, AddressableAssetSettings.kRemoteBuildPath, oldBuildPath);
                     profileSettings.SetValue(profileId, AddressableAssetSettings.kRemoteLoadPath, oldLoadPath);
                     settings.BuildRemoteCatalog = oldBuildRemoteCatalog;
+                    settings.RemoteCatalogBuildPath = oldCatalogBuild;
+                    settings.RemoteCatalogLoadPath = oldCatalogLoad;
                     EditorUtility.SetDirty(settings);
                     AssetDatabase.SaveAssets();
                 }
 
                 string stagedOutput = Path.Combine(
-                    ctx.ServerDataDir,
-                    "addressables",
-                    GetBuildTargetName(ctx.BuildTarget));
+                    ctx.ServerDataDir, resourceDirectory);
                 if (!Directory.Exists(stagedOutput) || Directory.GetFiles(stagedOutput, "*", SearchOption.AllDirectories).Length == 0)
                     throw new Exception($"Addressables 构建产物目录不存在或为空：{stagedOutput}");
                 ctx.Log($"      Addressables Build 完成 → {stagedOutput}");
 
                 // ADR-009：定位产出的远程 catalog_*.json，把内容身份写入上下文，供 GenerateManifest 纳入已验签清单。
                 ctx.ResourceCatalog = CaptureRemoteCatalogIdentity(stagedOutput, ctx);
+                ctx.ResourceCatalog.RelativePath = resourceDirectory + "/" + ctx.ResourceCatalog.FileName;
+
+                CopyDirectory(stagedOutput, Path.Combine(ctx.ServerDataDir, "addressables", GetBuildTargetName(ctx.BuildTarget)));
 
                 // 旧窗口额外输出路径仅作本地联调兼容；正式发布由 AtomicPublishArtifacts 使用 Profile.UploadRoot 提交。
                 if (!string.IsNullOrEmpty(ctx.BundleOutputDir))

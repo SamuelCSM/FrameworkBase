@@ -1,4 +1,6 @@
 using System;
+using System.Globalization;
+using System.Text;
 using Framework.Core;
 using Framework.HotUpdate;
 using Framework.Serialization;
@@ -10,8 +12,9 @@ namespace Framework.RemoteConfig
     /// <para>
     /// 远端配置能改灰度、开关和数值，是一条实打实的远程控制通道；TLS 只保证"这段字节来自那个域名"，
     /// 挡不住 CDN 被投毒、后台账号被盗，也挡不住本地缓存被改后在下次启动被原样信任。
-    /// 因此配了公钥就要求载荷自带签名，签名覆盖<b>原始 payload 字节</b>——
-    /// 不能对反序列化后重新生成的 JSON 验签，字段顺序与空白变化会破坏签名边界。
+    /// 因此配了公钥就要求载荷自带签名，签名覆盖由 <see cref="BuildSigningBytes"/> 构造的规范化字节
+    /// （同时绑定 <c>KeyId</c>、<c>ExpiresAtUnixSeconds</c> 与原始 <c>Payload</c> 字符串），
+    /// 防止篡改载荷、篡改过期时刻延长重放窗口或替换密钥标识。
     /// </para>
     /// <para>
     /// 未配置公钥时不启用（返回原样载荷）：远程配置本就是可选能力，模板与开发期没有签名服务，
@@ -20,9 +23,12 @@ namespace Framework.RemoteConfig
     /// </summary>
     public static class RemoteConfigSignature
     {
+        /// <summary>规范化签名输入格式版本号，确保签名语义可演进且不可被跨格式重放。</summary>
+        private const string SigningFormatVersion = "v1";
+
         /// <summary>
         /// 签名信封。服务端把真实配置 JSON 原样放进 <see cref="Payload"/>，
-        /// 并用私钥对该字符串的 UTF-8 字节做 RSA-SHA256 签名。
+        /// 并用私钥对 <see cref="BuildSigningBytes"/> 产出的 UTF-8 字节做 RSA-SHA256 签名。
         /// </summary>
         [Serializable]
         public sealed class SignedEnvelope
@@ -30,14 +36,65 @@ namespace Framework.RemoteConfig
             /// <summary>选择信任根用的密钥 ID，须与 AppConfig 公钥环中的条目匹配。</summary>
             public string KeyId = string.Empty;
 
-            /// <summary>Base64 的 RSA-SHA256 签名，覆盖 <see cref="Payload"/> 的 UTF-8 字节。</summary>
+            /// <summary>旧版客户端校验 Payload 原始 UTF-8 字节的 RSA-SHA256 签名。</summary>
             public string Signature = string.Empty;
+
+            /// <summary>新版客户端校验 KeyId、有效期和 Payload 的规范化签名。</summary>
+            public string MetadataSignature;
 
             /// <summary>真实配置 JSON 文本（原样字符串，不做二次转义之外的任何改动）。</summary>
             public string Payload = string.Empty;
 
-            /// <summary>过期时刻（Unix 秒）；0 表示不设过期。用于限制一份被截获的旧配置能被重放多久。</summary>
+            /// <summary>过期时刻（Unix 秒）；0 表示不设过期，负值非法。用于限制一份被截获的旧配置能被重放多久。</summary>
             public long ExpiresAtUnixSeconds;
+        }
+
+        /// <summary>发布端用同一把密钥为两代客户端生成一份信封。</summary>
+        public static SignedEnvelope CreateSignedEnvelope(string keyId, long expiresAtUnixSeconds, string payload,
+            Func<byte[], string> sign)
+        {
+            if (sign == null) throw new ArgumentNullException(nameof(sign));
+            byte[] canonical = BuildSigningBytes(keyId, expiresAtUnixSeconds, payload);
+            return new SignedEnvelope
+            {
+                KeyId = keyId,
+                ExpiresAtUnixSeconds = expiresAtUnixSeconds,
+                Payload = payload,
+                Signature = sign(Encoding.UTF8.GetBytes(payload)),
+                MetadataSignature = sign(canonical)
+            };
+        }
+
+        /// <summary>
+        /// 构造远程配置签名信封的规范化待签名字节。
+        /// 将签名版本、<paramref name="keyId"/>、<paramref name="expiresAtUnixSeconds"/> 与原始
+        /// <paramref name="payload"/> 一并纳入签名边界，确保过期时间与密钥标识同样受密码学保护。
+        /// </summary>
+        /// <param name="keyId">签名密钥标识（不得包含换行符）。</param>
+        /// <param name="expiresAtUnixSeconds">过期时刻（Unix 秒，0 表示不设过期）。</param>
+        /// <param name="payload">原始配置 JSON 文本。</param>
+        /// <returns>供 RSA-SHA256 签名与验签使用的 UTF-8 字节数组。</returns>
+        /// <exception cref="ArgumentException"><paramref name="keyId"/> 包含换行符或 <paramref name="expiresAtUnixSeconds"/> 为负数时抛出。</exception>
+        public static byte[] BuildSigningBytes(string keyId, long expiresAtUnixSeconds, string payload)
+        {
+            if (string.IsNullOrWhiteSpace(keyId))
+                throw new ArgumentException("KeyId 不能为空。", nameof(keyId));
+            if (keyId.IndexOf('\n') >= 0 || keyId.IndexOf('\r') >= 0)
+                throw new ArgumentException("KeyId 不得包含换行符。", nameof(keyId));
+            if (expiresAtUnixSeconds < 0)
+                throw new ArgumentOutOfRangeException(nameof(expiresAtUnixSeconds), "ExpiresAtUnixSeconds 不得为负数。");
+            if (payload == null)
+                throw new ArgumentNullException(nameof(payload));
+
+            string canonical = string.Concat(
+                SigningFormatVersion,
+                "\n",
+                keyId,
+                "\n",
+                expiresAtUnixSeconds.ToString(CultureInfo.InvariantCulture),
+                "\n",
+                payload);
+            return Encoding.UTF8.GetBytes(canonical);
         }
 
         /// <summary>
@@ -84,6 +141,16 @@ namespace Framework.RemoteConfig
                 rejectReason = "签名信封缺少 KeyId";
                 return false;
             }
+            if (envelope.KeyId.IndexOf('\n') >= 0 || envelope.KeyId.IndexOf('\r') >= 0)
+            {
+                rejectReason = "签名信封 KeyId 含非法换行符";
+                return false;
+            }
+            if (envelope.ExpiresAtUnixSeconds < 0)
+            {
+                rejectReason = $"签名信封过期时间非法（expiresAt={envelope.ExpiresAtUnixSeconds}）";
+                return false;
+            }
             if (string.IsNullOrWhiteSpace(envelope.Signature) || string.IsNullOrEmpty(envelope.Payload))
             {
                 rejectReason = "签名信封缺少 Signature 或 Payload";
@@ -98,8 +165,12 @@ namespace Framework.RemoteConfig
                 return false;
             }
 
-            byte[] payloadBytes = System.Text.Encoding.UTF8.GetBytes(envelope.Payload);
-            if (!UpdateSecurity.VerifyManifestSignature(payloadBytes, envelope.Signature, publicKey))
+            byte[] signingBytes = BuildSigningBytes(envelope.KeyId, envelope.ExpiresAtUnixSeconds, envelope.Payload);
+            // 过渡版曾把规范化签名放在 Signature。两种格式一律验证完整元数据。
+            string signature = string.IsNullOrEmpty(envelope.MetadataSignature)
+                ? envelope.Signature
+                : envelope.MetadataSignature;
+            if (!UpdateSecurity.VerifyManifestSignature(signingBytes, signature, publicKey))
             {
                 rejectReason = "RSA-SHA256 签名不匹配";
                 return false;

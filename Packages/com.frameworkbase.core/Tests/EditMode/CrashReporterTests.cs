@@ -123,6 +123,66 @@ namespace Framework.Tests
             StringAssert.Contains("boom", mock.ManagedExceptions[0].Message);
         }
 
+        [Test]
+        public void Install_WhenOutboundDisallowed_DefersDeviceIdAndActivatesOnConsent()
+        {
+            var backend = new PrivacyAwareMockCrashBackend();
+            CrashReporter.Register(backend);
+            CrashReporter.Install(allowOutboundTelemetry: false);
+
+            Assert.IsFalse(backend.Session.AllowOutboundTelemetry);
+            Assert.AreEqual(string.Empty, backend.Session.DeviceId, "隐私未同意前不得传入设备标识");
+            Assert.AreEqual(0, backend.ActivatedCount);
+
+            CrashReporter.NotifyOutboundTelemetryAllowed();
+            CrashReporter.NotifyOutboundTelemetryAllowed();
+            Assert.AreEqual(1, backend.ActivatedCount, "隐私同意后应幂等通知后端一次");
+            Assert.IsFalse(string.IsNullOrEmpty(backend.ActivatedDeviceId), "同意后应补齐设备标识");
+        }
+
+        [Test]
+        public void 撤回后停止原生采集和补报_再次同意后恢复()
+        {
+            var backend = new PrivacyAwareMockCrashBackend();
+            CrashReporter.Register(backend);
+            CrashReporter.Install(true);
+            CrashReporter.NotifyOutboundTelemetryRevoked();
+            CrashReporter.NotifyOutboundTelemetryRevoked();
+            Assert.AreEqual(1, backend.Revocations);
+            Assert.IsFalse(CrashReporter.TryUploadPendingAsync().GetAwaiter().GetResult());
+            CrashReporter.SetUser("revoked");
+            Assert.AreEqual(0, backend.Users);
+            CrashReporter.NotifyOutboundTelemetryAllowed();
+            CrashReporter.SetUser("allowed");
+            Assert.AreEqual(1, backend.Users);
+            Assert.IsTrue(CrashReporter.TryUploadPendingAsync().GetAwaiter().GetResult());
+        }
+
+        /// <summary>支持隐私同意延迟激活回调的测试后端。</summary>
+        private sealed class PrivacyAwareMockCrashBackend : ICrashBackend, IPrivacyAwareCrashBackend
+        {
+            public CrashSessionInfo Session { get; private set; }
+            public int ActivatedCount { get; private set; }
+            public string ActivatedDeviceId { get; private set; }
+
+            public string Name => "privacy-mock";
+            public int Revocations, Users;
+            public void OnOutboundTelemetryRevoked() => Revocations++;
+
+            public void Install(in CrashSessionInfo session) => Session = session;
+            public void SetUser(string userId) => Users++;
+            public void SetCustomKey(string key, string value) { }
+            public void LeaveBreadcrumb(string message) { }
+            public void RecordManagedException(in ManagedExceptionInfo error) { }
+            public UniTask<bool> TryFlushPendingAsync() => UniTask.FromResult(true);
+
+            public void OnOutboundTelemetryAllowed(string deviceId)
+            {
+                ActivatedCount++;
+                ActivatedDeviceId = deviceId;
+            }
+        }
+
         // ── LocalFileCrashBackend 落盘 ──────────────────────────────────────
 
         [Test]

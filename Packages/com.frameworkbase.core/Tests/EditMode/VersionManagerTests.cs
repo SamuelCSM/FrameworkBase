@@ -1,5 +1,9 @@
+using System.Reflection;
+using System.Text;
+using Cysharp.Threading.Tasks;
 using Framework.HotUpdate;
 using NUnit.Framework;
+using UnityEngine;
 
 namespace Framework.Tests
 {
@@ -15,6 +19,20 @@ namespace Framework.Tests
             ResourceVersion = res,
             CodeVersion = code
         };
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase(" ")]
+        [TestCase("n/a")]
+        public void 无设备标识_仅允许全量热更(string deviceId)
+        {
+            var server = V("1.0", 2, 3);
+            foreach (int percent in new[] { 0, 1, 99, 100 })
+            {
+                server.GrayPercent = percent;
+                Assert.AreEqual(percent == 0 || percent == 100, VersionManager.IsDeviceInGrayRollout(server, deviceId));
+            }
+        }
 
         // ── 版本号比较 ───────────────────────────────────────────────────────
 
@@ -130,6 +148,54 @@ namespace Framework.Tests
             // 锁死默认约定：AppConfig 未配置时回退值即历史硬编码约定，保证既有项目零迁移。
             Assert.AreEqual("HotUpdate.Entry.HotfixEntry", VersionManager.DefaultHotUpdateEntryTypeFullName);
             Assert.AreEqual("HotUpdate", VersionManager.ToAssemblyName(VersionManager.DefaultCodePatchFileName));
+        }
+
+        [Test]
+        public void 本地版本异步加载_使用StreamingAssets异步基线并供同步入口复用()
+        {
+            string packagedJson = $"{{\"AppVersion\":\"{Application.version}\",\"ResourceVersion\":7,\"CodeVersion\":4}}";
+            int readCalls = 0;
+
+            VersionManager.ClearPackagedVersionCache();
+            VersionManager.PackagedVersionBytesReader = relativePath =>
+            {
+                readCalls++;
+                Assert.AreEqual("version.json", relativePath);
+                return UniTask.FromResult(readCalls == 1 ? null : Encoding.UTF8.GetBytes(packagedJson));
+            };
+
+            try
+            {
+                VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
+                Assert.AreEqual(1, readCalls);
+                UpdateInfo asyncVersion = VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
+                Assert.AreEqual(2, readCalls);
+                Assert.GreaterOrEqual(asyncVersion.ResourceVersion, 7);
+
+                // 同步入口直接复用异步预热的出厂基线，不再依赖 Android 不可用的 File.Exists。
+                UpdateInfo syncVersion = VersionManager.GetLocalVersion();
+                VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
+                Assert.AreEqual(2, readCalls, "同步入口应复用已缓存的出厂版本基线");
+                Assert.AreEqual(asyncVersion.ResourceVersion, syncVersion.ResourceVersion);
+            }
+            finally
+            {
+                VersionManager.PackagedVersionBytesReader = null;
+                VersionManager.ClearPackagedVersionCache();
+            }
+        }
+
+        [Test]
+        public void HybridCLR元数据加载器_仅解析StreamingAssets相对路径且无persistent回退()
+        {
+            Assert.AreEqual(
+                "HybridCLRMetadata/mscorlib.dll.bytes",
+                HybridCLRMetadataLoader.ResolveMetadataRelativePath("mscorlib.dll"));
+
+            MethodInfo persistentFallback = typeof(HybridCLRMetadataLoader).GetMethod(
+                "TryReadPersistent",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.IsNull(persistentFallback, "AOT 补充元数据不得从可写 persistentDataPath 根目录回退读取");
         }
     }
 }
