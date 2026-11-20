@@ -17,19 +17,31 @@ namespace Framework.Tests
     /// </summary>
     public class PrivacyComplianceTests
     {
+        private const string ConsentKey = "Privacy.AcceptedPolicyVersion";
+        private string _root;
+        private bool _hadConsent;
+        private int _savedConsent;
+
         [SetUp]
         public void SetUp()
         {
             AnalyticsSchemaRegistry.Shared = AnalyticsSchemaRegistry.CreateWithFrameworkEvents();
             AnalyticsSchemaRegistry.Shared.Register(new AnalyticsEventSchema("e_after_consent"));
-            PlayerPrefs.DeleteKey("Privacy.AcceptedPolicyVersion");
+            _root = Path.Combine(Path.GetTempPath(), "FrameworkPrivacy-" + System.Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_root);
+            _hadConsent = PlayerPrefs.HasKey(ConsentKey);
+            _savedConsent = PlayerPrefs.GetInt(ConsentKey);
+            PlayerPrefs.DeleteKey(ConsentKey);
             AppConfig.ClearCache();
         }
 
         [TearDown]
         public void TearDown()
         {
-            PlayerPrefs.DeleteKey("Privacy.AcceptedPolicyVersion");
+            if (_hadConsent) PlayerPrefs.SetInt(ConsentKey, _savedConsent);
+            else PlayerPrefs.DeleteKey(ConsentKey);
+            PlayerPrefs.Save();
+            Directory.Delete(_root, true);
             AppConfig.ClearCache();
             AnalyticsSchemaRegistry.Shared = AnalyticsSchemaRegistry.CreateWithFrameworkEvents();
         }
@@ -79,7 +91,7 @@ namespace Framework.Tests
         public void 采集闸门关闭_Track不产生数据_Flush不出网()
         {
             var analytics = new AnalyticsManager();
-            analytics.OnInit();
+            analytics.Initialize(_root);
             analytics.ClearQueue();
             var backend = new CountingBackend();
             analytics.SetBackend(backend);
@@ -103,7 +115,7 @@ namespace Framework.Tests
         [Test]
         public void 配置要求同意_初始化即关闸并清掉待补报快照()
         {
-            string pendingPath = Path.Combine(Application.persistentDataPath, "analytics_pending.jsonl");
+            string pendingPath = Path.Combine(_root, "analytics_pending.jsonl");
             File.WriteAllText(pendingPath, "{}");
 
             AppConfigAsset config = ScriptableObject.CreateInstance<AppConfigAsset>();
@@ -112,7 +124,7 @@ namespace Framework.Tests
             SetAppConfigForTest(config);
 
             var analytics = new AnalyticsManager();
-            analytics.OnInit();
+            analytics.Initialize(_root);
             var backend = new CountingBackend();
             analytics.SetBackend(backend);
 
@@ -137,7 +149,7 @@ namespace Framework.Tests
             SetAppConfigForTest(config);
 
             var remoteConfig = new RemoteConfigManager();
-            remoteConfig.OnInit();
+            remoteConfig.Initialize(_root);
             var backend = new CountingRemoteConfigBackend();
             remoteConfig.SetBackend(backend);
 
@@ -146,7 +158,15 @@ namespace Framework.Tests
                 Assert.IsFalse(remoteConfig.HasResolvedDeviceId, "未同意前 OnInit 不得读取设备硬件标识");
                 Assert.IsFalse(remoteConfig.FetchAndActivateAsync().GetAwaiter().GetResult(), "未同意前拉取必须被拦截");
                 Assert.AreEqual(0, backend.FetchCount, "未同意前不得调用远端配置后端");
-                Assert.IsFalse(remoteConfig.HasResolvedDeviceId, "拉取被拦截后仍不得读取设备硬件标识");
+                foreach (int percent in new[] { 0, 99, 100 })
+                {
+                    remoteConfig.SetDefaults(new Dictionary<string, object>
+                    {
+                        ["feature"] = new Dictionary<string, object> { ["rollout"] = percent }
+                    });
+                    Assert.AreEqual(percent == 100, remoteConfig.IsFeatureEnabled("feature"));
+                }
+                Assert.IsFalse(remoteConfig.HasResolvedDeviceId, "灰度判定与被拦截的拉取都不能读取设备标识");
             }
             finally
             {
@@ -161,33 +181,33 @@ namespace Framework.Tests
         [Test]
         public void 抹除_删除遥测残留文件且逐项报告()
         {
-            // 造崩溃记录、启动指标与日志导出包假文件
-            string crash = Path.Combine(Application.persistentDataPath, "crash_reports.jsonl");
-            string metrics = Path.Combine(Application.persistentDataPath, "launch_metrics_last.json");
-            string logDumpsDir = Path.Combine(Application.persistentDataPath, "LogDumps");
-            string logDumpFile = Path.Combine(logDumpsDir, "dump_test.txt");
-            File.WriteAllText(crash, "{}");
-            File.WriteAllText(metrics, "{}");
-            Directory.CreateDirectory(logDumpsDir);
-            File.WriteAllText(logDumpFile, "userId=secret");
+            string profile = Directory.CreateDirectory(Path.Combine(_root, "profile")).FullName;
+            string other = Directory.CreateDirectory(Path.Combine(_root, "other", "LogDumps")).FullName;
+            string sentinel = Path.Combine(other, "keep.txt");
+            File.WriteAllText(sentinel, "keep");
+            string[] files = { "analytics_pending.jsonl", "remote_config_cache.json", "crash_reports.jsonl",
+                "crash_reports.jsonl.uploading", "launch_metrics_last.json", "Logs/current.log", "LogDumps/dump.txt" };
+            foreach (string name in files)
+            {
+                string path = Path.Combine(profile, name);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, "{}");
+            }
 
-            List<PrivacyCompliance.EraseEntry> report = PrivacyCompliance.EraseAllLocalUserData();
+            var stores = new HashSet<string> { "telemetry", "saves", "consent", "secrets", "logger" };
+            var report = PrivacyCompliance.EraseAllLocalUserData(profile, null, null,
+                revokeTelemetry: () => stores.Remove("telemetry"),
+                deleteSaves: () => stores.Remove("saves"),
+                deletePrefs: () => stores.Remove("consent"),
+                deleteSecrets: () => stores.Remove("secrets"),
+                stopLogging: () => stores.Remove("logger"));
 
-            Assert.IsFalse(File.Exists(crash), "崩溃记录应被删除");
-            Assert.IsFalse(File.Exists(metrics), "启动指标快照应被删除");
-            Assert.IsFalse(Directory.Exists(logDumpsDir), "LogDumps 诊断导出目录应被删除");
-            Assert.Greater(report.Count, 0, "应产出逐项报告");
-            foreach (PrivacyCompliance.EraseEntry entry in report)
-                Assert.IsTrue(entry.Success, $"纯单测环境所有项都应成功: {entry}");
-        }
-
-        [Test]
-        public void 抹除_同意状态一并清空()
-        {
-            PrivacyConsent.Accept(5);
-            PrivacyCompliance.EraseAllLocalUserData(); // DeleteAllPrefs 连同意记录一起清
-
-            Assert.IsFalse(PrivacyConsent.IsAccepted(5), "抹除后按未同意处理（语义正确）");
+            Assert.IsEmpty(stores);
+            Assert.IsEmpty(Directory.GetFileSystemEntries(profile));
+            Assert.AreEqual("keep", File.ReadAllText(sentinel));
+            Assert.AreEqual(9, report.Count);
+            foreach (var entry in report)
+                Assert.IsTrue(entry.Success, entry.ToString());
         }
 
         private sealed class CountingBackend : IAnalyticsBackend

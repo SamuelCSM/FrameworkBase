@@ -249,6 +249,9 @@ namespace Framework.HotUpdate
             if (percent <= 0 || percent >= 100)
                 return true;
 
+            if (string.IsNullOrWhiteSpace(deviceId) || deviceId == SystemInfo.unsupportedIdentifier)
+                return false;
+
             string salt = $"{deviceId}:{serverVersion.AppVersion}:{serverVersion.ResourceVersion}:{serverVersion.CodeVersion}:gray";
             return StableHash.Bucket(salt) < percent;
         }
@@ -406,7 +409,9 @@ namespace Framework.HotUpdate
         public static async UniTask<UpdateInfo> GetLocalVersionAsync()
         {
             await EnsurePackagedVersionLoadedAsync();
-            return BuildLocalVersion(CloneUpdateInfo(_cachedPackagedVersion));
+            return BuildLocalVersion(_cachedPackagedAppVersion == Application.version
+                ? CloneUpdateInfo(_cachedPackagedVersion)
+                : null);
         }
 
         /// <summary>
@@ -451,6 +456,7 @@ namespace Framework.HotUpdate
                 GameLog.Error($"[VersionManager] 异步读取出厂版本文件失败：{ex.Message}");
             }
 
+            if (parsed == null) return;
             _cachedPackagedVersion = parsed;
             _cachedPackagedAppVersion = currentAppVersion;
             _packagedVersionLoaded = true;

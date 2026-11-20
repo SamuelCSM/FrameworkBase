@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.IO;
 using Cysharp.Threading.Tasks;
 using Framework.Analytics;
 using NUnit.Framework;
@@ -14,6 +15,7 @@ namespace Framework.Tests
     {
         private AnalyticsManager _analytics;
         private FakeBackend _backend;
+        private string _root;
 
         [SetUp]
         public void SetUp()
@@ -21,8 +23,9 @@ namespace Framework.Tests
             AnalyticsSchemaRegistry.Shared = AnalyticsSchemaRegistry.CreateWithFrameworkEvents();
             RegisterTestEvents("e1", "e2", "purchase", "after_drop");
             _analytics = new AnalyticsManager();
-            _analytics.OnInit();
-            _analytics.ClearQueue(); // 清掉可能存在的历史落盘补报，保证用例计数确定
+            _root = Path.Combine(Path.GetTempPath(), "FrameworkAnalytics-" + System.Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_root);
+            _analytics.Initialize(_root);
             _backend = new FakeBackend();
             _analytics.SetBackend(_backend);
         }
@@ -32,6 +35,7 @@ namespace Framework.Tests
         {
             _analytics.ClearQueue(); // 不让用例事件落盘污染下次运行
             _analytics.OnShutdown();
+            Directory.Delete(_root, true);
             AnalyticsSchemaRegistry.Shared = AnalyticsSchemaRegistry.CreateWithFrameworkEvents();
         }
 
@@ -199,7 +203,7 @@ namespace Framework.Tests
             Wait(_analytics.FlushAsync());        // 排空队列 → 应删除 pending 文件
 
             string pendingPath = System.IO.Path.Combine(
-                UnityEngine.Application.persistentDataPath, "analytics_pending.jsonl");
+                _root, "analytics_pending.jsonl");
             Assert.AreEqual(0, _analytics.QueuedCount);
             Assert.IsFalse(System.IO.File.Exists(pendingPath), "队列排空后落盘快照应被删除");
         }

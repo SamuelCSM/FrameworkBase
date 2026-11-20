@@ -72,6 +72,37 @@ namespace Framework.Tests
         }
 
         [Test]
+        public void 双签信封_同一响应供两代验签_新客户端拒绝降级和篡改()
+        {
+            TrustKey("k1");
+            var envelope = RemoteConfigSignature.CreateSignedEnvelope("k1", 500, Payload,
+                bytes => UpdateSecurity.SignManifest(bytes, _privateKeyXml));
+            string raw = JsonSerializers.Shared.ToJson(envelope, false);
+            var legacy = JsonSerializers.Shared.FromJson<LegacyEnvelope>(raw);
+            Assert.AreEqual("k1", legacy.KeyId);
+            Assert.AreEqual(500, legacy.ExpiresAtUnixSeconds);
+            Assert.IsTrue(UpdateSecurity.VerifyManifestSignature(Encoding.UTF8.GetBytes(legacy.Payload),
+                legacy.Signature, _publicKeyXml));
+            Assert.IsTrue(RemoteConfigSignature.TryUnwrap(raw, _config, 499, out var payload, out _));
+            Assert.AreEqual(Payload, payload);
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(raw, _config, 501, out _, out _));
+            envelope.ExpiresAtUnixSeconds = 0;
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(JsonSerializers.Shared.ToJson(envelope, false),
+                _config, 501, out _, out _));
+            Assert.IsFalse(RemoteConfigSignature.TryUnwrap(JsonSerializers.Shared.ToJson(legacy, false),
+                _config, 499, out _, out _), "删除元数据签名后，旧载荷签名不能通过新版校验");
+        }
+
+        [Serializable]
+        private class LegacyEnvelope
+        {
+            public string KeyId = string.Empty;
+            public long ExpiresAtUnixSeconds = 0;
+            public string Signature = string.Empty;
+            public string Payload = string.Empty;
+        }
+
+        [Test]
         public void 未配置公钥_明文载荷原样放行()
         {
             // 远程配置是可选能力，模板与开发期没有签名服务；强制启用会让这条路整个不可用。

@@ -28,7 +28,7 @@ namespace Framework.Core.Telemetry
         private static bool _installed;
 
         /// <summary>当前是否已允许出网遥测与硬件设备标识采集。</summary>
-        private static bool _outboundTelemetryAllowed;
+        private static volatile bool _outboundTelemetryAllowed;
 
         /// <summary>当前后端名（未装配时为 none）。</summary>
         public static string BackendName => _backend?.Name ?? "none";
@@ -130,6 +130,18 @@ namespace Framework.Core.Telemetry
             }
         }
 
+        /// <summary>撤回出网许可，停止原生遥测并阻止后续补报。</summary>
+        public static void NotifyOutboundTelemetryRevoked()
+        {
+            if (!_installed || !_outboundTelemetryAllowed) return;
+            _outboundTelemetryAllowed = false;
+            if (_backend is IPrivacyAwareCrashBackend privacyAware)
+            {
+                try { privacyAware.OnOutboundTelemetryRevoked(); }
+                catch (Exception ex) { GameLog.Error($"[CrashReporter] {_backend.Name} 停止遥测失败：{ex.Message}"); }
+            }
+        }
+
         /// <summary>设置归因用户（登录成功 / 切号后调用）。未 Install 时静默忽略。</summary>
         public static void SetUser(string userId) => SafeForward(b => b.SetUser(userId));
 
@@ -145,7 +157,7 @@ namespace Framework.Core.Telemetry
         /// </summary>
         public static async UniTask<bool> TryUploadPendingAsync()
         {
-            if (_backend == null) return false;
+            if (!_outboundTelemetryAllowed || _backend == null) return false;
 
             try
             {
@@ -166,8 +178,8 @@ namespace Framework.Core.Telemetry
         {
             if (!_installed) return;
             Application.logMessageReceivedThreaded -= OnLogMessage;
+            NotifyOutboundTelemetryRevoked();
             _installed = false;
-            _outboundTelemetryAllowed = false;
             _backend = null;
         }
 
@@ -177,7 +189,7 @@ namespace Framework.Core.Telemetry
         /// </summary>
         private static void OnLogMessage(string condition, string stackTrace, LogType type)
         {
-            if (type != LogType.Exception) return;
+            if (type != LogType.Exception || (!_outboundTelemetryAllowed && _backend is IPrivacyAwareCrashBackend)) return;
 
             var info = new ManagedExceptionInfo(
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds(), condition, stackTrace, type);
@@ -196,7 +208,7 @@ namespace Framework.Core.Telemetry
         private static void SafeForward(Action<ICrashBackend> action)
         {
             ICrashBackend backend = _backend;
-            if (backend == null) return;
+            if (backend == null || (!_outboundTelemetryAllowed && backend is IPrivacyAwareCrashBackend)) return;
 
             try
             {

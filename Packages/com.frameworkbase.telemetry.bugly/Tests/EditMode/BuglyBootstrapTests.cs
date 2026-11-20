@@ -87,7 +87,8 @@ namespace Framework.Telemetry.Bugly.Tests
         [Test]
         public void 隐私未同意时_Bugly延迟启动原生SDK_同意后激活()
         {
-            var backend = new BuglyCrashBackend(ConfiguredOptions());
+            var native = new RecordingNative();
+            var backend = new BuglyCrashBackend(ConfiguredOptions(), native);
             CrashReporter.Register(backend);
             CrashReporter.Install(allowOutboundTelemetry: false);
 
@@ -95,6 +96,35 @@ namespace Framework.Telemetry.Bugly.Tests
 
             CrashReporter.NotifyOutboundTelemetryAllowed();
             Assert.IsTrue(backend.IsNativeStarted, "隐私同意达成后应延迟启动 Bugly 原生 SDK");
+            CrashReporter.NotifyOutboundTelemetryRevoked();
+            Assert.IsFalse(backend.IsNativeStarted);
+            Assert.AreEqual(1, native.Stops);
+            int before = native.Writes;
+            backend.SetUser("revoked");
+            backend.SetCustomKey("uid", "revoked");
+            backend.LeaveBreadcrumb("revoked");
+            backend.RecordManagedException(default);
+            Assert.AreEqual(before, native.Writes);
+            CrashReporter.NotifyOutboundTelemetryAllowed();
+            Assert.AreEqual(2, native.Starts);
+            Assert.AreEqual(0, native.RevokedWrites);
+        }
+
+        private sealed class RecordingNative : IBuglyNative
+        {
+            public int Starts, Stops, Writes, RevokedWrites;
+            public bool Start(string appId, bool debug, BuglyRegion region) { Starts++; return true; }
+            public void Stop() => Stops++;
+            public void SetUser(string userId) => Record(userId);
+            public void SetKeyValue(string key, string value) => Record(value);
+            public void Log(string message) => Record(message);
+            public void ReportException(string name, string reason, string stack) => Record(reason);
+
+            private void Record(string value)
+            {
+                Writes++;
+                if (value == "revoked") RevokedWrites++;
+            }
         }
     }
 }

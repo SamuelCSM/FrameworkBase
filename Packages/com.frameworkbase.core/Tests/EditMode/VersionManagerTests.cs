@@ -20,6 +20,20 @@ namespace Framework.Tests
             CodeVersion = code
         };
 
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase(" ")]
+        [TestCase("n/a")]
+        public void 无设备标识_仅允许全量热更(string deviceId)
+        {
+            var server = V("1.0", 2, 3);
+            foreach (int percent in new[] { 0, 1, 99, 100 })
+            {
+                server.GrayPercent = percent;
+                Assert.AreEqual(percent == 0 || percent == 100, VersionManager.IsDeviceInGrayRollout(server, deviceId));
+            }
+        }
+
         // ── 版本号比较 ───────────────────────────────────────────────────────
 
         [Test]
@@ -147,18 +161,21 @@ namespace Framework.Tests
             {
                 readCalls++;
                 Assert.AreEqual("version.json", relativePath);
-                return UniTask.FromResult(Encoding.UTF8.GetBytes(packagedJson));
+                return UniTask.FromResult(readCalls == 1 ? null : Encoding.UTF8.GetBytes(packagedJson));
             };
 
             try
             {
-                UpdateInfo asyncVersion = VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
+                VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
                 Assert.AreEqual(1, readCalls);
+                UpdateInfo asyncVersion = VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
+                Assert.AreEqual(2, readCalls);
                 Assert.GreaterOrEqual(asyncVersion.ResourceVersion, 7);
 
                 // 同步入口直接复用异步预热的出厂基线，不再依赖 Android 不可用的 File.Exists。
                 UpdateInfo syncVersion = VersionManager.GetLocalVersion();
-                Assert.AreEqual(1, readCalls, "同步入口应复用已缓存的出厂版本基线");
+                VersionManager.GetLocalVersionAsync().GetAwaiter().GetResult();
+                Assert.AreEqual(2, readCalls, "同步入口应复用已缓存的出厂版本基线");
                 Assert.AreEqual(asyncVersion.ResourceVersion, syncVersion.ResourceVersion);
             }
             finally

@@ -80,4 +80,15 @@ bool fetched = await GameEntry.RemoteConfig.FetchAndActivateAsync();
 `version.json` 支持 `GrayPercent` 字段（0 或缺省 = 全量；1~99 = 灰度百分比）：
 未命中分桶的设备把本次 version.json 当作"无更新"，放量上调后自动纳入。
 分桶盐含目标版本号——每次新发布重新洗牌，避免同一批设备永远当小白鼠；
+设备标识不可用时跳过 1～99% 的热更及远配灰度，全量仍正常生效。
 同一发布内上调放量时已命中设备保持命中。判定在 `VersionManager.IsDeviceInGrayRollout`。
+
+## 签名配置的滚动发布
+
+先在配置服务部署双签，再发布新客户端。用同一份原始 JSON 和同一个 KeyId 调用
+RemoteConfigSignature.CreateSignedEnvelope(keyId, expiresAtUnixSeconds, payload, sign)。
+回调使用对应私钥执行 RSA-SHA256 并返回 Base64。旧客户端从 Signature 校验 Payload 的 UTF-8 字节。
+新客户端从 MetadataSignature 校验 BuildSigningBytes 生成的字节，绑定 KeyId、有效期与原始 Payload。
+
+磁盘缓存沿用相同的验签规则。升级后的客户端忽略仅含旧载荷签名的缓存，在获取双签配置前使用本地默认值。
+若已投放过用 Signature 校验规范化字节的过渡客户端，请为该版本保留原响应或按客户端版本分流，直至其退役。

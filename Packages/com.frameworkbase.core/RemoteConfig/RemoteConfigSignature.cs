@@ -36,14 +36,33 @@ namespace Framework.RemoteConfig
             /// <summary>选择信任根用的密钥 ID，须与 AppConfig 公钥环中的条目匹配。</summary>
             public string KeyId = string.Empty;
 
-            /// <summary>Base64 的 RSA-SHA256 签名，覆盖 <see cref="BuildSigningBytes"/> 产出的规范化字节。</summary>
+            /// <summary>旧版客户端校验 Payload 原始 UTF-8 字节的 RSA-SHA256 签名。</summary>
             public string Signature = string.Empty;
+
+            /// <summary>新版客户端校验 KeyId、有效期和 Payload 的规范化签名。</summary>
+            public string MetadataSignature;
 
             /// <summary>真实配置 JSON 文本（原样字符串，不做二次转义之外的任何改动）。</summary>
             public string Payload = string.Empty;
 
             /// <summary>过期时刻（Unix 秒）；0 表示不设过期，负值非法。用于限制一份被截获的旧配置能被重放多久。</summary>
             public long ExpiresAtUnixSeconds;
+        }
+
+        /// <summary>发布端用同一把密钥为两代客户端生成一份信封。</summary>
+        public static SignedEnvelope CreateSignedEnvelope(string keyId, long expiresAtUnixSeconds, string payload,
+            Func<byte[], string> sign)
+        {
+            if (sign == null) throw new ArgumentNullException(nameof(sign));
+            byte[] canonical = BuildSigningBytes(keyId, expiresAtUnixSeconds, payload);
+            return new SignedEnvelope
+            {
+                KeyId = keyId,
+                ExpiresAtUnixSeconds = expiresAtUnixSeconds,
+                Payload = payload,
+                Signature = sign(Encoding.UTF8.GetBytes(payload)),
+                MetadataSignature = sign(canonical)
+            };
         }
 
         /// <summary>
@@ -147,7 +166,11 @@ namespace Framework.RemoteConfig
             }
 
             byte[] signingBytes = BuildSigningBytes(envelope.KeyId, envelope.ExpiresAtUnixSeconds, envelope.Payload);
-            if (!UpdateSecurity.VerifyManifestSignature(signingBytes, envelope.Signature, publicKey))
+            // 过渡版曾把规范化签名放在 Signature。两种格式一律验证完整元数据。
+            string signature = string.IsNullOrEmpty(envelope.MetadataSignature)
+                ? envelope.Signature
+                : envelope.MetadataSignature;
+            if (!UpdateSecurity.VerifyManifestSignature(signingBytes, signature, publicKey))
             {
                 rejectReason = "RSA-SHA256 签名不匹配";
                 return false;

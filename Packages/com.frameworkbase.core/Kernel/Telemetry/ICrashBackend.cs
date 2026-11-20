@@ -58,6 +58,9 @@ namespace Framework.Core.Telemetry
         /// <summary>隐私同意允许出网采集后调用，由后端延迟启动原生 SDK 并补齐设备标识。</summary>
         /// <param name="deviceId">同意后取得的设备标识。</param>
         void OnOutboundTelemetryAllowed(string deviceId);
+
+        /// <summary>撤回同意时停止原生捕获与上传，并清除会话归因。</summary>
+        void OnOutboundTelemetryRevoked();
     }
 
     /// <summary>崩溃后端 <see cref="ICrashBackend.Install"/> 时的会话信息（仅含框架最早期即可取到的字段）。</summary>

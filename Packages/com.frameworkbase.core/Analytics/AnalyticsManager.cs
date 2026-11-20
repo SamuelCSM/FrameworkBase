@@ -85,11 +85,13 @@ namespace Framework.Analytics
         /// <summary>是否已读取过设备硬件标识（隐私合规测试校验用）。</summary>
         internal bool HasResolvedDeviceId => !string.IsNullOrEmpty(_deviceId);
 
-        public override void OnInit()
+        public override void OnInit() => Initialize(Application.persistentDataPath);
+
+        internal void Initialize(string persistentDataPath)
         {
             _sessionId = Guid.NewGuid().ToString("N");
             _appVersion = Application.version;
-            _pendingFilePath = Path.Combine(Application.persistentDataPath, PendingFileName);
+            _pendingFilePath = Path.Combine(persistentDataPath, PendingFileName);
 
             ApplyPrivacyGateFromConfig();
             RegisterPrivacyConsentListener();

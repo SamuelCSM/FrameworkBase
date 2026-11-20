@@ -61,9 +61,11 @@ namespace Framework.RemoteConfig
         /// <summary>是否已读取过设备硬件标识（隐私合规测试校验用）。</summary>
         internal bool HasResolvedDeviceId => !string.IsNullOrEmpty(_deviceId);
 
-        public override void OnInit()
+        public override void OnInit() => Initialize(Application.persistentDataPath);
+
+        internal void Initialize(string persistentDataPath)
         {
-            _cachePath = Path.Combine(Application.persistentDataPath, CacheFileName);
+            _cachePath = Path.Combine(persistentDataPath, CacheFileName);
             _appVersion = Application.version;
 
             LoadCacheFromDisk();
@@ -343,7 +345,9 @@ namespace Framework.RemoteConfig
                     return true; // 判定有效，结果为关。
                 if (percent < 100)
                 {
-                    enabled = StableHash.Bucket($"{ResolveDeviceId()}:{key}") < percent;
+                    string deviceId = ResolveDeviceId();
+                    enabled = !string.IsNullOrWhiteSpace(deviceId) && deviceId != SystemInfo.unsupportedIdentifier
+                        && StableHash.Bucket($"{deviceId}:{key}") < percent;
                     return true;
                 }
             }

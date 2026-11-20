@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+using System;
 using Cysharp.Threading.Tasks;
 using Framework.Core.Telemetry;
 
@@ -22,17 +22,20 @@ namespace Framework.Telemetry.Bugly
     {
         private readonly BuglyOptions _options;
         private readonly object _stateLock = new object();
-        private readonly Dictionary<string, string> _pendingKeys = new Dictionary<string, string>();
-        private CrashSessionInfo _session;
-        private string _pendingUserId;
+        private readonly IBuglyNative _native;
+        private string _appVersion;
+        private string _buildType;
         private bool _installed;
         private bool _nativeStarted;
 
         /// <summary>创建 Bugly 崩溃后端实例。</summary>
         /// <param name="options">Bugly 初始化参数。</param>
-        public BuglyCrashBackend(BuglyOptions options)
+        public BuglyCrashBackend(BuglyOptions options) : this(options, new BuglyNative()) { }
+
+        internal BuglyCrashBackend(BuglyOptions options, IBuglyNative native)
         {
             _options = options ?? new BuglyOptions();
+            _native = native ?? throw new ArgumentNullException(nameof(native));
         }
 
         /// <inheritdoc />
@@ -67,149 +70,70 @@ namespace Framework.Telemetry.Bugly
 
             lock (_stateLock)
             {
-                _session = session;
+                _appVersion = session.AppVersion;
+                _buildType = session.BuildType;
                 _installed = true;
+                if (session.AllowOutboundTelemetry)
+                    OnOutboundTelemetryAllowed(session.DeviceId);
             }
-
-            if (!session.AllowOutboundTelemetry)
-            {
-                GameLog.Log("[BuglyCrashBackend] 隐私同意未完成，延迟启动 Bugly 原生 SDK（等待同意后激活）");
-                return;
-            }
-
-            StartNativeIfNeeded(session.DeviceId);
         }
 
-        /// <inheritdoc />
         public void OnOutboundTelemetryAllowed(string deviceId)
         {
-            if (!_options.IsConfigured)
-                return;
-
             lock (_stateLock)
             {
-                if (!_installed || _nativeStarted)
-                    return;
+                if (!_installed || _nativeStarted) return;
+                _nativeStarted = _native.Start(_options.AppId, _options.IsDebug, _options.Region);
+                if (!_nativeStarted) return;
+                _native.SetKeyValue("app_version", _appVersion);
+                _native.SetKeyValue("build_type", _buildType);
+                if (!string.IsNullOrEmpty(_options.Channel))
+                    _native.SetKeyValue("channel", _options.Channel);
+                if (!string.IsNullOrEmpty(deviceId))
+                    _native.SetKeyValue("device_id", deviceId);
             }
-
-            StartNativeIfNeeded(deviceId);
         }
 
-        /// <inheritdoc />
+        public void OnOutboundTelemetryRevoked()
+        {
+            lock (_stateLock)
+            {
+                if (!_nativeStarted) return;
+                _nativeStarted = false;
+                _native.Stop();
+            }
+        }
+
         public void SetUser(string userId)
         {
-            string normalized = userId ?? string.Empty;
             lock (_stateLock)
-            {
-                if (!_nativeStarted)
-                {
-                    _pendingUserId = normalized;
-                    return;
-                }
-            }
-
-            BuglyNative.SetUser(normalized);
+                if (_nativeStarted) _native.SetUser(userId ?? string.Empty);
         }
 
-        /// <inheritdoc />
         public void SetCustomKey(string key, string value)
         {
-            if (string.IsNullOrEmpty(key))
-                return;
-
-            string normalized = value ?? string.Empty;
             lock (_stateLock)
-            {
-                if (!_nativeStarted)
-                {
-                    _pendingKeys[key] = normalized;
-                    return;
-                }
-            }
-
-            BuglyNative.SetKeyValue(key, normalized);
+                if (_nativeStarted && !string.IsNullOrEmpty(key)) _native.SetKeyValue(key, value ?? string.Empty);
         }
 
-        /// <inheritdoc />
         public void LeaveBreadcrumb(string message)
         {
-            if (string.IsNullOrEmpty(message) || !IsNativeStarted)
-                return;
-
-            BuglyNative.Log(message);
+            lock (_stateLock)
+                if (_nativeStarted && !string.IsNullOrEmpty(message)) _native.Log(message);
         }
 
-        /// <inheritdoc />
         public void RecordManagedException(in ManagedExceptionInfo error)
         {
-            if (!IsNativeStarted)
-                return;
-
-            // 首行作为异常名，其余作为原因；托管栈原样带上。Bugly 记为非致命，可在后台单独看。
-            string message = error.Message ?? string.Empty;
-            int split = message.IndexOf(':');
-            string name = split > 0 ? message.Substring(0, split) : "ManagedException";
-            BuglyNative.ReportException(name, message, error.StackTrace ?? string.Empty);
-        }
-
-        /// <inheritdoc />
-        public UniTask<bool> TryFlushPendingAsync()
-        {
-            // 原生致命崩溃由 Bugly 在原生层落盘并经自身管道下次启动上报——框架侧无积压可冲刷。
-            return UniTask.FromResult(false);
-        }
-
-        /// <summary>幂等启动 Bugly 原生 SDK，并回放启动前缓存的归因用户与自定义键值。</summary>
-        /// <param name="deviceId">隐私同意后允许上报的设备标识。</param>
-        private void StartNativeIfNeeded(string deviceId)
-        {
-            CrashSessionInfo session;
-            string pendingUser;
-            KeyValuePair<string, string>[] pendingKeys;
-
             lock (_stateLock)
             {
-                if (_nativeStarted)
-                    return;
-
-                _nativeStarted = true;
-                session = _session;
-                pendingUser = _pendingUserId;
-                _pendingUserId = null;
-
-                if (_pendingKeys.Count > 0)
-                {
-                    pendingKeys = new KeyValuePair<string, string>[_pendingKeys.Count];
-                    int idx = 0;
-                    foreach (KeyValuePair<string, string> pair in _pendingKeys)
-                        pendingKeys[idx++] = pair;
-                    _pendingKeys.Clear();
-                }
-                else
-                {
-                    pendingKeys = null;
-                }
+                if (!_nativeStarted) return;
+                string message = error.Message ?? string.Empty;
+                int split = message.IndexOf(':');
+                string name = split > 0 ? message.Substring(0, split) : "ManagedException";
+                _native.ReportException(name, message, error.StackTrace ?? string.Empty);
             }
-
-            BuglyNative.Start(_options.AppId, _options.IsDebug, _options.Region);
-
-            // 把早期即知的会话维度作为自定义键透传，Bugly 崩溃报告即可按构建/渠道/设备聚合。
-            BuglyNative.SetKeyValue("app_version", session.AppVersion);
-            BuglyNative.SetKeyValue("build_type", session.BuildType);
-            if (!string.IsNullOrEmpty(_options.Channel))
-                BuglyNative.SetKeyValue("channel", _options.Channel);
-            if (!string.IsNullOrEmpty(deviceId))
-                BuglyNative.SetKeyValue("device_id", deviceId);
-
-            if (pendingUser != null)
-                BuglyNative.SetUser(pendingUser);
-            if (pendingKeys != null)
-            {
-                for (int i = 0; i < pendingKeys.Length; i++)
-                    BuglyNative.SetKeyValue(pendingKeys[i].Key, pendingKeys[i].Value);
-            }
-
-            GameLog.Log($"[BuglyCrashBackend] Bugly 已装载（region={_options.Region}, debug={_options.IsDebug}）");
         }
+
+        public UniTask<bool> TryFlushPendingAsync() => UniTask.FromResult(false);
     }
 }

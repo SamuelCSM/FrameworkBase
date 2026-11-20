@@ -666,10 +666,13 @@ namespace Framework.Core
             {
                 _privacyConsentSub = Event.Subscribe<int>(
                     GameMessage.PrivacyConsentChanged,
-                    _ =>
+                    version =>
                     {
-                        if (!Privacy.PrivacyConsent.IsOutboundDataAllowed())
+                        if (version <= 0 || !Privacy.PrivacyConsent.IsOutboundDataAllowed())
+                        {
+                            Telemetry.CrashReporter.NotifyOutboundTelemetryRevoked();
                             return;
+                        }
                         Telemetry.CrashReporter.NotifyOutboundTelemetryAllowed();
                         Telemetry.CrashReporter.TryUploadPendingAsync().Forget();
                     });

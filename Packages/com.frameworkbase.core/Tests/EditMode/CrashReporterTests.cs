@@ -140,6 +140,24 @@ namespace Framework.Tests
             Assert.IsFalse(string.IsNullOrEmpty(backend.ActivatedDeviceId), "同意后应补齐设备标识");
         }
 
+        [Test]
+        public void 撤回后停止原生采集和补报_再次同意后恢复()
+        {
+            var backend = new PrivacyAwareMockCrashBackend();
+            CrashReporter.Register(backend);
+            CrashReporter.Install(true);
+            CrashReporter.NotifyOutboundTelemetryRevoked();
+            CrashReporter.NotifyOutboundTelemetryRevoked();
+            Assert.AreEqual(1, backend.Revocations);
+            Assert.IsFalse(CrashReporter.TryUploadPendingAsync().GetAwaiter().GetResult());
+            CrashReporter.SetUser("revoked");
+            Assert.AreEqual(0, backend.Users);
+            CrashReporter.NotifyOutboundTelemetryAllowed();
+            CrashReporter.SetUser("allowed");
+            Assert.AreEqual(1, backend.Users);
+            Assert.IsTrue(CrashReporter.TryUploadPendingAsync().GetAwaiter().GetResult());
+        }
+
         /// <summary>支持隐私同意延迟激活回调的测试后端。</summary>
         private sealed class PrivacyAwareMockCrashBackend : ICrashBackend, IPrivacyAwareCrashBackend
         {
@@ -148,13 +166,15 @@ namespace Framework.Tests
             public string ActivatedDeviceId { get; private set; }
 
             public string Name => "privacy-mock";
+            public int Revocations, Users;
+            public void OnOutboundTelemetryRevoked() => Revocations++;
 
             public void Install(in CrashSessionInfo session) => Session = session;
-            public void SetUser(string userId) { }
+            public void SetUser(string userId) => Users++;
             public void SetCustomKey(string key, string value) { }
             public void LeaveBreadcrumb(string message) { }
             public void RecordManagedException(in ManagedExceptionInfo error) { }
-            public UniTask<bool> TryFlushPendingAsync() => UniTask.FromResult(false);
+            public UniTask<bool> TryFlushPendingAsync() => UniTask.FromResult(true);
 
             public void OnOutboundTelemetryAllowed(string deviceId)
             {

@@ -72,7 +72,7 @@ namespace Framework.Telemetry.Bugly
 
             if (!nativeLinked)
             {
-                declineReason = "原生 SDK 未链接（缺 FRAMEWORKBASE_BUGLY_SDK 宏，或运行在 Editor / 非 Android|iOS 平台）";
+                declineReason = "当前构建没有可撤回的原生 SDK（请检查移动平台、SDK 宏与 iOS 停止桥）";
                 return false;
             }
 

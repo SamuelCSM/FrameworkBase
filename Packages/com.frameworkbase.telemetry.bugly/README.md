@@ -63,3 +63,11 @@ GameEntry.Awake
 
 主干 `com.frameworkbase.core` 只定义 `ICrashBackend` 契约与 `CrashReporter` 编排器，**不含**
 任何厂商代码。本包是其一个参考实现；换 Sentry / Crashlytics 照此模式另起一个扩展包即可。
+
+## 撤回隐私同意
+
+Android 撤回时关闭 Bugly（CrashReport.closeBugly），本进程停止接收归因、异常和面包屑。
+重新同意后，Android 在下一次冷启动恢复原生捕获。
+
+iOS 仅在接入方的桥能停止原生捕获和上传、清理用户归因时启用。桥须导出 fb_bugly_stop()，
+并在 iOS 构建中额外定义 FRAMEWORKBASE_BUGLY_IOS_REVOCABLE。只有原启动桥的项目沿用本地崩溃后端。
