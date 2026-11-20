@@ -55,6 +55,29 @@ if (Test-Path (Join-Path $projectPath "Temp\UnityLockfile")) {
 $artifacts = Join-Path $projectPath "Logs\ci"
 New-Item -ItemType Directory -Force $artifacts | Out-Null
 
+# Unity.exe 是 GUI 程序。持有本次启动的进程，等它退出并释放工程后再读报告、启动下一阶段。
+function Invoke-UnityBatch([string[]]$UnityArguments, [string]$LogPath) {
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $UnityPath
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    # Windows PowerShell 5.1 没有 ArgumentList；引号和结尾反斜线需按原生命令行规则转义。
+    $startInfo.Arguments = ($UnityArguments | ForEach-Object {
+        '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        if (-not $process.WaitForExit(300000)) {
+            if (-not $process.HasExited) { $process.Kill() }
+            throw "Unity 执行超时（300s），详见日志: $LogPath"
+        }
+        return $process.ExitCode
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
 # ── 单个测试平台的执行 + 结果解析 ─────────────────────────────────────────
 function Invoke-UnityTests([string]$platform) {
     $tag = $platform.ToLowerInvariant()
@@ -65,43 +88,17 @@ function Invoke-UnityTests([string]$platform) {
     Write-Host ""
     Write-Host "── $platform 测试 ──────────────────────────────"
 
-    & $UnityPath -batchmode -nographics `
-        -projectPath $projectPath `
-        -runTests -testPlatform $platform `
-        -testResults $resultsPath `
-        -logFile $logPath
-    $exit = $LASTEXITCODE
-    if ($null -eq $exit) { $exit = 1 }
-
-    # batchmode 下 Unity 进程返回可能早于结果文件落盘（退出码不可靠的同类问题），必须轮询等待结果文件出现。
-    # 窗口取 300s：EditMode 套件随用例增长而变长，叠加本机许可握手重试的启动波动，60s 会误判「未生成」。
-    # 注：GitHub Linux CI 用 game-ci/unity-test-runner，自带更宽超时，本窗口只作用于本地 / pre-push 门禁。
-    for ($i = 0; $i -lt 1500 -and -not (Test-Path $resultsPath); $i++) {
-        if ($i -gt 0 -and $i % 25 -eq 0) {
-            Write-Host "等待 $platform 结果文件落盘... $([int]($i / 5))s"
-        }
-        Start-Sleep -Milliseconds 200
-    }
+    $exit = Invoke-UnityBatch -UnityArguments @(
+        "-batchmode", "-nographics", "-projectPath", $projectPath,
+        "-runTests", "-testPlatform", $platform,
+        "-testResults", $resultsPath, "-logFile", $logPath
+    ) -LogPath $logPath
 
     if (Test-Path $resultsPath) {
-        [xml]$xml = $null
-        for ($i = 0; $i -lt 300; $i++) {
-            try {
-                [xml]$candidate = Get-Content -Encoding UTF8 -Raw $resultsPath
-                if ($null -ne $candidate.DocumentElement) {
-                    $xml = $candidate
-                    break
-                }
-            }
-            catch {
-            }
-
-            if ($i -gt 0 -and $i % 25 -eq 0) {
-                Write-Host "等待 $platform 结果文件写入完成... $([int]($i / 5))s"
-            }
-            Start-Sleep -Milliseconds 200
+        try {
+            [xml]$xml = Get-Content -LiteralPath $resultsPath -Encoding UTF8 -Raw
         }
-        if ($null -eq $xml) {
+        catch {
             Write-Host "无法解析 $platform 结果文件，详见日志: $logPath"
             return 1
         }
@@ -168,59 +165,12 @@ function Invoke-AssetGate {
     )
     if ($StrictFonts) { $gateArgs += "-strictFonts" }
 
-    & $UnityPath @gateArgs
-    $procExit = $LASTEXITCODE
-
-    # 以 CiGate 落日志的 ASCII 结论哨兵为准，而非 Unity 进程退出码：
-    # batchmode 下即便 EditorApplication.Exit(0)，Unity 进程仍可能返回非 0（与测试跑道同款现象）。
-    # 关键：Unity 日志在进程退出后仍有落盘延迟（末尾几行可能还没冲刷），必须轮询等待哨兵出现，
-    # 否则会读到不含结论的半截日志而误判「未产出结论」。纯 ASCII 匹配 + UTF8 读取，免受中文编码影响。
-    #
-    # 判定基于「日志稳定性」而非固定短窗口——退出卡死（licensing 握手失败 / abort_threads）会把已算出的
-    # 结论哨兵的冲刷拖到进程返回之后很久，30s 固定窗口会把「已通过、只是没冲完」误报成「未产出结论」。
-    # 改法：见到哨兵即用；未见到则只在日志「停止增长」（冲刷完成）后才判定无结论，避免误报，也不在真失败
-    # 时空等满上限。硬上限 300s 兜底防永久卡死。
+    $procExit = Invoke-UnityBatch -UnityArguments $gateArgs -LogPath $logPath
+    # Unity 已退出，现在读取本次完整日志。缺少明确结论时，即使进程正常退出也判失败。
     $verdict = $null
-    $lastSize = -1
-    $stableCount = 0
-    $maxIterations = 1500     # 300s 硬上限（1500 × 200ms）
-    $stableThreshold = 15     # 连续 15 × 200ms = 3s 大小不变，视为 Unity 已停止写日志、冲刷完成
-    for ($i = 0; $i -lt $maxIterations; $i++) {
-        $size = -1
-        $item = Get-Item $logPath -ErrorAction SilentlyContinue
-        if ($item) { $size = $item.Length }
-
-        if ($size -ne $lastSize) {
-            # 日志有新内容：重扫结论哨兵（仅在变化时扫，省去每 200ms 全量读大日志的浪费）。
-            $lastSize = $size
-            $stableCount = 0
-            $endLine = Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match "\[CiGate\]\s+GATE_RESULT\s+exit=(\d+)" } | Select-Object -Last 1
-            if ($endLine -and $endLine -match "GATE_RESULT\s+exit=(\d+)") {
-                $verdict = [int]$Matches[1]
-                break
-            }
-        }
-        elseif ($size -ge 0) {
-            # 大小稳定：Unity 已停止写日志。连续稳定达阈值 = 冲刷完成且仍无哨兵 = 真无结论，提前收敛。
-            $stableCount++
-            if ($stableCount -ge $stableThreshold) { break }
-        }
-
-        if ($i -gt 0 -and $i % 25 -eq 0) {
-            Write-Host "等待资源门禁结论落盘... $([int]($i / 5))s"
-        }
-        Start-Sleep -Milliseconds 200
-    }
-
-    # 终局重扫：轮询是靠「文件大小连续 3s 不变」判定冲刷完成的，而 Windows 上目录项记录的大小
-    # 可能滞后于实际写入——Unity 退出后曾出现大小停滞数秒、随后整块冲刷的情况，循环会在哨兵可见
-    # 之前就按「无结论」收敛，把已通过的门禁误报成失败。循环只在大小变化时扫，故此处无条件补扫一次。
-    if ($null -eq $verdict) {
-        $endLine = Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue |
-            Where-Object { $_ -match "\[CiGate\]\s+GATE_RESULT\s+exit=(\d+)" } | Select-Object -Last 1
-        if ($endLine -and $endLine -match "GATE_RESULT\s+exit=(\d+)") { $verdict = [int]$Matches[1] }
-    }
+    $resultLine = Select-String -LiteralPath $logPath -Encoding UTF8 -ErrorAction SilentlyContinue `
+        -Pattern '^\[CiGate\]\s+GATE_RESULT\s+exit=(\d+)\s*$' | Select-Object -Last 1
+    if ($resultLine) { $verdict = [int]$resultLine.Matches[0].Groups[1].Value }
 
     # 摘出门禁关键行（此时日志已完整）。必须走 Write-Host：否则这些行会并入函数返回值，
     # 污染 $gateExit（PowerShell 函数返回全部未捕获输出，而非仅 return 值）。
@@ -271,25 +221,11 @@ function Invoke-BuildSizeGate([string]$buildDir) {
     if ($BuildSizeWarnOnly) { $gateArgs += "-buildSizeWarnOnly" }
     if ($BuildSizeBudgetMB -gt 0) { $gateArgs += @("-buildSizeBudgetMB", "$BuildSizeBudgetMB") }
 
-    & $UnityPath @gateArgs
-    $procExit = $LASTEXITCODE
-
-    # 与资源门禁同款：以 ASCII 结论哨兵为准（batchmode 退出码不可靠），轮询等日志落盘。
+    $procExit = Invoke-UnityBatch -UnityArguments $gateArgs -LogPath $logPath
     $verdict = $null
-    for ($i = 0; $i -lt 150; $i++) {
-        if (Test-Path $logPath) {
-            $endLine = Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match "\[BuildSizeGate\]\s+GATE_RESULT\s+exit=(\d+)" } | Select-Object -Last 1
-            if ($endLine -and $endLine -match "GATE_RESULT\s+exit=(\d+)") {
-                $verdict = [int]$Matches[1]
-                break
-            }
-        }
-        if ($i -gt 0 -and $i % 25 -eq 0) {
-            Write-Host "等待包体门禁结论落盘... $([int]($i / 5))s"
-        }
-        Start-Sleep -Milliseconds 200
-    }
+    $resultLine = Select-String -LiteralPath $logPath -Encoding UTF8 -ErrorAction SilentlyContinue `
+        -Pattern '^\[BuildSizeGate\]\s+GATE_RESULT\s+exit=(\d+)\s*$' | Select-Object -Last 1
+    if ($resultLine) { $verdict = [int]$resultLine.Matches[0].Groups[1].Value }
 
     # 摘关键行（走 Write-Host，避免并入返回值污染 $gateExit）。
     Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue |
