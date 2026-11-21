@@ -12,6 +12,16 @@
   `GameEntry.OnApplicationPause` 按 组件 → 模块 → `GameMessage.ApplicationPauseChanged`（9009，参数 bool）顺序转发。
   红点模块切后台时做已看版本检查点保存（不清运行态）并尽力回推 ServerAccount 待推进度。
 
+- **可观察值 `BindableProperty<T>` / `IReadOnlyBindableProperty<T>`（Foundation，纯 C#）**：值变化才通知、
+  订阅可立即回调、写时复制订阅表（通知零分配、回调内增删安全）、通知中重入写入统一以最新值再通知一轮、
+  订阅者异常隔离、互相改写成环时有限轮截断并报告。`UIBase` 新增 `Bind(property, apply)` 与
+  `AutoDispose(disposable)`，窗口关闭时自动解绑。EditMode 9 例。
+
+- **分帧预算调度器 `FrameBudgetScheduler`（Foundation，纯 C#）**：把批量主线程工作按每帧毫秒预算摊开执行，
+  支持一次性动作 / 可分步任务 / 可等待的 `RunAsync`，优先级 + 同级 FIFO，分步任务预算耗尽停在队首续跑，
+  每帧至少执行一个单元防饿死，可设单帧单元上限。`FrameBudgetScheduler.Shared` 挂 UniTask PlayerLoop 自动推进；
+  时钟可注入，EditMode 9 例。
+
 - **特效池化管理 `VfxManager`（opt-in，唯一"引擎能力"缺口补齐）**：架在框架既有 `IGameObjectProvider`
   池化取还之上，补三件缺口——① 按时长/粒子系统自动回收；② 跟随目标；③ 按 `DeviceTier` 的同屏并发上限
   削峰（新增纯映射 `DeviceTierResourceTuning.MaxConcurrentEffects`：Low=16/Mid=32/High=64，超上限即丢弃，

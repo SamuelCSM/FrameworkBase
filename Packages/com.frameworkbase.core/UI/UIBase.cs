@@ -88,6 +88,9 @@ namespace Framework
         /// <summary>当前窗口持有的事件订阅句柄列表，OnClose 时自动释放。</summary>
         private List<EventSubscription> _eventSubscriptions;
 
+        /// <summary>经 <see cref="AutoDispose{TDisposable}"/> 托管的任意释放句柄（如数据绑定），OnClose 后自动释放。</summary>
+        private List<IDisposable> _closeDisposables;
+
         public override UILayer Layer         => _layer;
         public override bool    IsInitialized => _isInitialized;
         public override bool    IsOpened      => _isOpened;
@@ -296,6 +299,17 @@ namespace Framework
         /// </summary>
         private void DisposeAllSubscriptions()
         {
+            if (_closeDisposables != null && _closeDisposables.Count > 0)
+            {
+                // 逆序释放，与登记顺序对称；单个句柄异常不影响其余句柄释放
+                for (int i = _closeDisposables.Count - 1; i >= 0; i--)
+                {
+                    try { _closeDisposables[i]?.Dispose(); }
+                    catch (Exception ex) { GameLog.Exception(ex); }
+                }
+                _closeDisposables.Clear();
+            }
+
             if (_eventSubscriptions == null || _eventSubscriptions.Count == 0)
             {
                 return;
@@ -307,6 +321,37 @@ namespace Framework
             }
 
             _eventSubscriptions.Clear();
+        }
+
+        // ── 生命周期托管（窗口关闭时自动释放）──────────────────────────────
+
+        /// <summary>
+        /// 托管一个释放句柄到本次打开的生命周期：窗口关闭（OnClose 之后）时自动 Dispose。
+        /// 典型用法是 OnOpen 里登记数据绑定、外部服务订阅，免去在 OnClose 里逐个对称退订。
+        /// </summary>
+        /// <typeparam name="TDisposable">句柄类型。</typeparam>
+        /// <param name="disposable">待托管的句柄；null 时原样返回不登记。</param>
+        /// <returns>传入的句柄本身，便于链式写法。</returns>
+        protected TDisposable AutoDispose<TDisposable>(TDisposable disposable) where TDisposable : class, IDisposable
+        {
+            if (disposable == null) return null;
+            if (_closeDisposables == null) _closeDisposables = new List<IDisposable>();
+            _closeDisposables.Add(disposable);
+            return disposable;
+        }
+
+        /// <summary>
+        /// 把可观察值绑定到视图刷新逻辑：立即以当前值刷新一次，之后值变化即刷新，窗口关闭自动解绑。
+        /// 应在 OnOpen 中调用；在 OnInit 中调用会在首次关闭后失效，再次打开不会重新绑定。
+        /// </summary>
+        /// <typeparam name="T">值类型。</typeparam>
+        /// <param name="property">数据侧的可观察值。</param>
+        /// <param name="apply">把值写到视图的刷新动作。</param>
+        protected void Bind<T>(IReadOnlyBindableProperty<T> property, Action<T> apply)
+        {
+            if (property == null) throw new ArgumentNullException(nameof(property));
+            if (apply == null) throw new ArgumentNullException(nameof(apply));
+            AutoDispose(property.Subscribe(apply, invokeImmediately: true));
         }
 
         // ── 生命周期钩子（子类重写）──────────────────────────────────────────
