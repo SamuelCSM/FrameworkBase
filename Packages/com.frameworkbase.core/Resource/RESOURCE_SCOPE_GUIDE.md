@@ -39,6 +39,7 @@ using (var scope = GameEntry.Resource.CreateScope("RewardPopup"))
 |---|---|
 | 借还走同一个作用域 | 经 scope 借的资源直接找 ResourceManager 还，会导致 Dispose 二次归还、计数错乱 |
 | 提前还用 scope.ReleaseAsset / ReleaseInstance | 作用域会销账，Dispose 不再重复归还这一笔 |
+| 同地址多类型按类型还 | 作用域按 (地址, 类型) 记账；同地址借过 Texture2D 与 Sprite 时用 `scope.ReleaseAsset<T>` 指定还哪一份 |
 | Dispose 幂等 | 重复 Dispose 无副作用；Dispose 后再借被拒绝（Error 日志 + 返回 null） |
 | 外部 Destroy 的实例 | Dispose 时自动跳过（实例句柄随对象销毁已失效） |
 | 异步打断 | await 加载期间作用域被 Dispose，完成后自动归还该笔，不泄漏 |
@@ -51,10 +52,10 @@ using (var scope = GameEntry.Resource.CreateScope("RewardPopup"))
   不是让业务依赖它——依赖 Shutdown 兜底说明作用域没用对）。
 - **诊断计数**：`LiveAssetHandleCount / LiveInstanceCount / LiveLabelHandleCount`
   供性能 HUD 常驻显示；阶段切换前后对比这些数字，不回落即有泄漏。
-  `PrintLoadedAssets()` 打印逐地址引用计数。
+  `PrintLoadedAssets()` 打印逐 (地址, 类型) 引用计数。
 
 ## 架构说明
 
-作用域只依赖 `IResourceScopeHost` 四个方法（Load/Instantiate/ReleaseAsset/ReleaseInstance），
+作用域只依赖 `IResourceScopeHost` 的加载/实例化/归还方法（Load/Instantiate/按地址或按类型 ReleaseAsset/ReleaseInstance），
 不绑死 ResourceManager——记账逻辑用假宿主离线单测（`Tests/EditMode/ResourceScopeTests.cs`），
 不需要初始化 Addressables。

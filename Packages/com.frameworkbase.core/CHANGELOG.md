@@ -236,6 +236,11 @@
 
 ### 修复
 
+- **资源：缓存只按地址、不分类型**：预加载为 `Object` 后按 `Sprite` 取同一地址得到 null（命中 Texture2D 主资源）。
+  改为按 (地址, 类型) 缓存与计数；新增 `ReleaseAsset<T>` / `ReleaseAsset(address, Type)`，`AssetLease` 与
+  `ResourceScope` 按类型精确归还，无类型 `ReleaseAsset(address)` 按借出顺序后进先出保持对账。
+- **资源：实例化失败的句柄未释放**；**对象池 `Clear` 与在途模板加载竞态多占一份引用**（加模板世代号）。
+
 - ConfigManager 首装路径去噪：初始化时持久化数据库尚不存在属正常序列（LaunchFlow 随后从首包安装），该提示从 Warning 降为普通日志；「安装后仍无可用库」保持 Warning/Error。此前该噪声被验收器清库路径不对（未删真实的 `{persistentDataPath}/config.db`）掩盖，真实首装设备每次都会打出一条告警。
 - AudioManager 改用 `AssetLease<AudioClip>` 记录每次播放所有权；自然结束、Stop/StopAll、Shutdown、加载取消/失败均幂等归还，且代际安全 Handle 阻止池化 AudioSource 被旧引用误操作。
 - `.gitignore` 补齐 Addressables 内容构建生成的 `Assets/AddressableAssetsData/Windows.meta`（目录已忽略、其文件夹 meta 此前遗漏，资源发布后残留未跟踪文件）。

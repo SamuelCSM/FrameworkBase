@@ -148,9 +148,28 @@ namespace Framework.Tests
 
         // ── 假宿主 ───────────────────────────────────────────────────────────
 
+        [Test]
+        public void 同地址不同类型_按各自类型归还()
+        {
+            var scope = new ResourceScope(_host, "test");
+            Wait(scope.LoadAssetAsync<ScriptableObject>("icon"));
+            Wait(scope.LoadAssetAsync<TestAsset>("icon"));
+            Assert.AreEqual(2, scope.AssetRefCount);
+
+            scope.ReleaseAsset<TestAsset>("icon");
+            Assert.AreEqual(typeof(TestAsset), _host.ReleasedTypes.Last(), "按类型提前归还必须还到该类型的句柄");
+
+            scope.Dispose();
+            CollectionAssert.AreEquivalent(
+                new[] { typeof(TestAsset), typeof(ScriptableObject) },
+                _host.ReleasedTypes,
+                "Dispose 只归还剩下的那份，且带上借出时的类型");
+        }
+
         private sealed class FakeHost : IResourceScopeHost
         {
             public readonly List<string> ReleasedAssets = new List<string>();
+            public readonly List<System.Type> ReleasedTypes = new List<System.Type>();
             public readonly List<GameObject> ReleasedInstances = new List<GameObject>();
             public bool FailLoads;
             public bool HoldLoads;
@@ -177,6 +196,12 @@ namespace Framework.Tests
             }
 
             public void ReleaseAsset(string address) => ReleasedAssets.Add(address);
+
+            public void ReleaseAsset(string address, System.Type assetType)
+            {
+                ReleasedAssets.Add(address);
+                ReleasedTypes.Add(assetType);
+            }
 
             public void ReleaseInstance(GameObject instance) => ReleasedInstances.Add(instance);
 
