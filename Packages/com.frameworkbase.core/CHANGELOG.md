@@ -242,6 +242,11 @@
   创建，关闭时却直接 `Destroy`，实例句柄与依赖包永不释放；同类型建过池时还会被池拒收而残留在场景里。
   改为按 GameObject 实际来源（池 / Addressables 实例 / 代码工厂）回收；`GameObjectPool` 新增 `Discard`。
 - **UI：打开动画期间被关闭仍回调 `OnOpenReady` 并发布 Ready**：业务会在已关闭窗口上启动计时器/请求。
+- **场景：存在未激活的预加载时，任何后续场景加载永久卡住**：`activateOnLoad=false` 的预加载在引擎侧挂起，
+  后续场景异步操作全部排在其后；`CancelPreload` 只释放 Addressables 句柄、不结束引擎操作，同样卡死。
+  改为加载其它场景前先激活并卸载未激活预加载，同一时刻至多一个预加载。
+- **场景：激活预加载场景时忽略 Single 语义**：预加载固定 Additive，激活后旧场景（相机/监听器/逻辑）一直叠在后面运行。
+  现补齐"设为活动场景 + 卸载其余场景"；Single 加载后同步清理已被 Addressables 释放的旧句柄条目。
 - **资源：缓存只按地址、不分类型**：预加载为 `Object` 后按 `Sprite` 取同一地址得到 null（命中 Texture2D 主资源）。
   改为按 (地址, 类型) 缓存与计数；新增 `ReleaseAsset<T>` / `ReleaseAsset(address, Type)`，`AssetLease` 与
   `ResourceScope` 按类型精确归还，无类型 `ReleaseAsset(address)` 按借出顺序后进先出保持对账。
