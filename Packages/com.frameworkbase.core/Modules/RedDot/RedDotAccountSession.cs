@@ -27,7 +27,7 @@ namespace Framework.RedDot
 
     /// <summary>
     /// 把 RedDotService 的 LocalAccount 已看版本接到现有 SaveManager 账号隔离目录。
-    /// GameEntry 在身份绑定后加载、身份清除前保存。
+    /// GameEntry 在身份绑定后加载、身份清除前保存；应用切后台时另做一次不清运行态的检查点保存。
     /// </summary>
     public static class RedDotAccountSession
     {
@@ -81,6 +81,19 @@ namespace Framework.RedDot
             }
         }
 
+        /// <summary>
+        /// 检查点保存：落盘当前账号 LocalAccount 已看版本并尽力回推 ServerAccount 待推进度，<b>不清运行态</b>。
+        /// 用于应用切后台——移动端进入后台后进程可能被系统直接杀掉，<see cref="End"/> 不再有机会执行。
+        /// 未处于活跃账号会话时为空操作。
+        /// </summary>
+        public static void Checkpoint(RedDotService service)
+        {
+            if (!_active || service == null || !service.IsInitialized) return;
+            SaveLocalSeen(service);
+            // 回推是尽力而为：切后台后网络可能随时被挂起，失败会重新置为待推，等下次切后台或登出时再推。
+            _serverSync?.FlushAsync().Forget();
+        }
+
         /// <summary>异步触发当前账号已看版本落盘，并同步清空运行态；SaveManager 会捕获当前账号路径。</summary>
         public static void End(RedDotService service)
         {
@@ -91,19 +104,7 @@ namespace Framework.RedDot
             }
 
             if (_active)
-            {
-                IReadOnlyList<RedDotSeenRecord> exported = service.ExportSeen(RedDotSeenSaveMode.LocalAccount);
-                var save = new RedDotSeenSave();
-                for (int i = 0; i < exported.Count; i++)
-                {
-                    save.records.Add(new RedDotSeenSaveRecord
-                    {
-                        signalId = exported[i].SignalId,
-                        lastSeenVersion = exported[i].LastSeenVersion,
-                    });
-                }
-                SaveManager.Instance.Save(save);
-            }
+                SaveLocalSeen(service);
 
             // 清账号态前捕获 ServerAccount 视图并最终回推：快照与运行态解耦，不受随后 ResetAccountState 影响。
             if (_serverSync != null)
@@ -116,6 +117,22 @@ namespace Framework.RedDot
 
             service.ResetAccountState();
             _active = false;
+        }
+
+        /// <summary>导出 LocalAccount 已看版本并异步写入当前账号存档；SaveManager 在调用时即捕获账号路径。</summary>
+        private static void SaveLocalSeen(RedDotService service)
+        {
+            IReadOnlyList<RedDotSeenRecord> exported = service.ExportSeen(RedDotSeenSaveMode.LocalAccount);
+            var save = new RedDotSeenSave();
+            for (int i = 0; i < exported.Count; i++)
+            {
+                save.records.Add(new RedDotSeenSaveRecord
+                {
+                    signalId = exported[i].SignalId,
+                    lastSeenVersion = exported[i].LastSeenVersion,
+                });
+            }
+            SaveManager.Instance.Save(save);
         }
 
         /// <summary>登出收尾：最终回推捕获的 ServerAccount 快照，再释放会话订阅。</summary>

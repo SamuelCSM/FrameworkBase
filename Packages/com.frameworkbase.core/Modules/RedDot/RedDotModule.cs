@@ -206,6 +206,15 @@ namespace Framework
             => RedDotAccountSession.End(_service);
 
         /// <summary>
+        /// 切后台时做一次已看版本检查点保存（ADR-013）：移动端后台被杀不会走到 <see cref="OnAccountExit"/>，
+        /// 不在此保存，玩家下次启动会看到已读过的红点重新亮起。回到前台无需动作。
+        /// </summary>
+        public override void OnApplicationPause(bool isPaused)
+        {
+            if (isPaused) RedDotAccountSession.Checkpoint(_service);
+        }
+
+        /// <summary>
         /// 帧末统一结算：把本帧内多个来源对同一子树的写入合并为一次聚合与 UI 通知，避免重复计算/刷新。
         /// 目录就绪后首帧开启合并模式；读接口仍按需即时结算，保证"读到自己的写入"。
         /// </summary>

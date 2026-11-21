@@ -7,6 +7,11 @@
 
 ### 新增
 
+- **前后台切换进入模块与业务契约（ADR-013）**：新增可选模块接口 `IFrameworkModuleAppLifecycle`
+  （`FrameworkModuleBase` 默认空实现）与 `FrameworkModuleHost.BroadcastApplicationPause`；
+  `GameEntry.OnApplicationPause` 按 组件 → 模块 → `GameMessage.ApplicationPauseChanged`（9009，参数 bool）顺序转发。
+  红点模块切后台时做已看版本检查点保存（不清运行态）并尽力回推 ServerAccount 待推进度。
+
 - **特效池化管理 `VfxManager`（opt-in，唯一"引擎能力"缺口补齐）**：架在框架既有 `IGameObjectProvider`
   池化取还之上，补三件缺口——① 按时长/粒子系统自动回收；② 跟随目标；③ 按 `DeviceTier` 的同屏并发上限
   削峰（新增纯映射 `DeviceTierResourceTuning.MaxConcurrentEffects`：Low=16/Mid=32/High=64，超上限即丢弃，
@@ -251,6 +256,7 @@
   改为按 (地址, 类型) 缓存与计数；新增 `ReleaseAsset<T>` / `ReleaseAsset(address, Type)`，`AssetLease` 与
   `ResourceScope` 按类型精确归还，无类型 `ReleaseAsset(address)` 按借出顺序后进先出保持对账。
 - **资源：实例化失败的句柄未释放**；**对象池 `Clear` 与在途模板加载竞态多占一份引用**（加模板世代号）。
+- **红点：已看版本只在登出/退出时落盘**：移动端切后台被系统杀进程时不触发退出，已读红点重启后重新亮起（见 ADR-013）。
 
 - ConfigManager 首装路径去噪：初始化时持久化数据库尚不存在属正常序列（LaunchFlow 随后从首包安装），该提示从 Warning 降为普通日志；「安装后仍无可用库」保持 Warning/Error。此前该噪声被验收器清库路径不对（未删真实的 `{persistentDataPath}/config.db`）掩盖，真实首装设备每次都会打出一条告警。
 - AudioManager 改用 `AssetLease<AudioClip>` 记录每次播放所有权；自然结束、Stop/StopAll、Shutdown、加载取消/失败均幂等归还，且代际安全 Handle 阻止池化 AudioSource 被旧引用误操作。

@@ -753,6 +753,12 @@ namespace Framework.Core
             }
         }
 
+        /// <summary>
+        /// 前后台切换转发：先框架组件（网络/埋点等先完成自身挂起或恢复），再中间层模块检查点保存，
+        /// 最后广播给业务（ADR-013）。移动端切后台后进程可能被直接杀掉，<see cref="OnApplicationQuit"/>
+        /// 不保证执行，因此依赖退出回调落盘的状态必须在这里有一次保存机会。
+        /// </summary>
+        /// <param name="isPaused">true=进入后台，false=回到前台。</param>
         private void OnApplicationPause(bool isPaused)
         {
             for (int i = 0; i < _components.Count; i++)
@@ -760,6 +766,10 @@ namespace Framework.Core
                 try { _components[i].OnApplicationPause(isPaused); }
                 catch (Exception ex) { LogComponentError("OnApplicationPause", _components[i], ex); }
             }
+
+            Modules?.BroadcastApplicationPause(isPaused);
+            // EventManager 逐订阅者隔离异常，这里不需要再包一层。
+            Event?.Publish(GameMessage.ApplicationPauseChanged, isPaused);
         }
 
         private void OnApplicationFocus(bool hasFocus)
