@@ -138,6 +138,9 @@ namespace Framework
 
             await UIAnimator.PlayOpenAsync(GameObject, AnimConfig);
 
+            // 打开动画期间窗口可能已被关闭（连点返回、遮罩点击、CloseAllUI）：此时再回调 OnOpenReady
+            // 会让业务在已关闭的窗口上启动计时器/请求，且这些副作用不会再有 OnClose 来收尾。
+            if (!_isOpened) return;
             OnOpenReady();
         }
 

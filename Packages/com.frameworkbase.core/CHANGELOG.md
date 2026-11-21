@@ -236,6 +236,12 @@
 
 ### 修复
 
+- **UI：单实例窗口并发打开会生成两份实例**：加载期间的重复 `OpenUIAsync`（连点、事件与点击同时触发）都越过
+  "已打开"检查，各自实例化并重复入栈。改为按类型 single-flight，复用在途打开任务。
+- **UI：非池化窗口关闭时 Addressables 实例句柄泄漏**：`usePool:false` 打开的窗口经 `ResourceManager.InstantiateAsync`
+  创建，关闭时却直接 `Destroy`，实例句柄与依赖包永不释放；同类型建过池时还会被池拒收而残留在场景里。
+  改为按 GameObject 实际来源（池 / Addressables 实例 / 代码工厂）回收；`GameObjectPool` 新增 `Discard`。
+- **UI：打开动画期间被关闭仍回调 `OnOpenReady` 并发布 Ready**：业务会在已关闭窗口上启动计时器/请求。
 - **资源：缓存只按地址、不分类型**：预加载为 `Object` 后按 `Sprite` 取同一地址得到 null（命中 Texture2D 主资源）。
   改为按 (地址, 类型) 缓存与计数；新增 `ReleaseAsset<T>` / `ReleaseAsset(address, Type)`，`AssetLease` 与
   `ResourceScope` 按类型精确归还，无类型 `ReleaseAsset(address)` 按借出顺序后进先出保持对账。
