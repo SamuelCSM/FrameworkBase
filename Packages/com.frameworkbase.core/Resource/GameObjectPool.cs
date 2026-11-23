@@ -39,6 +39,10 @@ namespace Framework
         private UniTask<GameObject> _templateLoad;
         private bool _templateLoading;
 
+        // 模板世代：每次 Clear 递增。Clear 时仍在途的加载完成后发现世代已变，就地归还它占的那份引用，
+        // 而不是把一个已无人对账的模板装回池里（否则 Clear 后再发起的新加载会让同地址引用多出一份永不归零）。
+        private int _templateGeneration;
+
         /// <summary>
         /// 当前对象池中的对象数量
         /// </summary>
@@ -100,10 +104,28 @@ namespace Framework
             {
                 _templateLoading = true;
                 // Preserve：UniTask 默认只能被 await 一次，多个等待方共享同一句柄必须先保留。
-                _templateLoad = ResourceManager.Instance.LoadAssetAsync<GameObject>(_address).Preserve();
+                _templateLoad = LoadTemplateAsync(_templateGeneration).Preserve();
             }
 
-            GameObject loaded = await _templateLoad;
+            return await _templateLoad;
+        }
+
+        /// <summary>
+        /// 单次模板加载的实际执行体，仅由 <see cref="EnsureTemplateAsync"/> 以 single-flight 方式发起一次。
+        /// 完成时若世代未变则装入模板；若期间发生过 <see cref="Clear"/>，归还本次占的引用并返回 null。
+        /// </summary>
+        /// <param name="generation">发起加载时的模板世代。</param>
+        /// <returns>本世代可用的模板；加载失败或已过期返回 null。</returns>
+        private async UniTask<GameObject> LoadTemplateAsync(int generation)
+        {
+            GameObject loaded = await ResourceManager.Instance.LoadAssetAsync<GameObject>(_address);
+            if (generation != _templateGeneration)
+            {
+                // 过期加载的引用只在这里归还一次：所有等待方共享同一个 Preserve 任务，不会重复释放。
+                if (loaded != null) ResourceManager.Instance.ReleaseAsset(_address);
+                return null;
+            }
+
             if (loaded == null)
             {
                 _templateLoading = false;
@@ -282,6 +304,22 @@ namespace Framework
         }
 
         /// <summary>
+        /// 丢弃一个由本池取出、但调用方决定不再归还复用的活跃对象（如窗口以 destroy 方式关闭）。
+        /// 与直接 <c>Object.Destroy</c> 的区别是同步移出活跃集合并修正创建计数，
+        /// 否则活跃集合会持有已销毁对象，<see cref="CountActive"/> 与重复回收检查随之失真。
+        /// </summary>
+        /// <param name="obj">由 <see cref="GetAsync"/> 取出的对象；不属于本池时仅销毁并告警。</param>
+        public void Discard(GameObject obj)
+        {
+            if (obj == null) return;
+            if (_activeObjects.Remove(obj))
+                _createCount = Mathf.Max(0, _createCount - 1);
+            else
+                GameLog.Warning($"GameObjectPool.Discard: 对象不在活跃列表中，直接销毁 - {obj.name}");
+            Object.Destroy(obj);
+        }
+
+        /// <summary>
         /// 清空对象池
         /// </summary>
         public void Clear()
@@ -316,8 +354,10 @@ namespace Framework
                 _template = null;
             }
 
-            // 让下一次取用重新发起加载，而不是复用一个指向已释放资源的在途句柄。
+            // 让下一次取用重新发起加载，而不是复用一个指向已释放资源的在途句柄；
+            // 世代递增使仍在途的旧加载完成后自行归还引用。
             _templateLoading = false;
+            _templateGeneration++;
 
             GameLog.Log($"GameObjectPool.Clear: 清空对象池 - {_address}");
         }

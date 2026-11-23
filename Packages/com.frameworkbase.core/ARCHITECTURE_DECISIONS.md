@@ -943,3 +943,42 @@ UniTask + Unity.Addressables + Unity.ResourceManager + Unity.TextMeshPro + Unity
 
 **残留风险**：`Status` 是枚举，未来新增失败类别时既有 `switch` 不会编译报错。
 故要求调用方按 `IsSuccess` 判成功、按具体 `Status` 判特例，不写穷举 `switch` 的 default 兜底逻辑。
+
+---
+
+## ADR-013：前后台切换进入模块与业务契约——切后台是移动端最后一次可靠的保存时机（2026-11-21）
+
+**状态**：已实施。`IFrameworkModuleAppLifecycle`（`Core/Modules/FrameworkModuleHost.cs`）为模块可选契约，
+`FrameworkModuleBase` 默认空实现；`FrameworkModuleHost.BroadcastApplicationPause` 广播；
+`GameEntry.OnApplicationPause` 依次驱动框架组件 → 中间层模块 → `GameMessage.ApplicationPauseChanged`（9009，参数 bool）。
+红点模块在切后台时做已看版本检查点保存。
+
+**背景**：框架里"账号级状态何时落盘"的唯一挂点是账号退出——`OnAccountExit` 在登出与
+`OnApplicationQuit` 时触发。但移动端进入后台后，系统回收进程是直接杀掉，不会再有 `OnApplicationQuit`。
+于是红点"已看版本"这类只在退出时保存的状态，在最常见的离开方式（切后台后被系统回收）下整段丢失，
+表现为玩家下次启动看到已读过的红点重新亮起。业务层同样只有 `OnBusinessExit` 一个退出钩子，处境相同。
+
+框架组件早有 `FrameworkComponent.OnApplicationPause`，但中间层模块与 L3 业务都拿不到这个信号。
+
+**决策**：
+
+1. 模块侧新增**可选**接口 `IFrameworkModuleAppLifecycle.OnApplicationPause(bool)`，宿主按接口探测广播，
+   运行阶段异常隔离、跳过 Faulted 模块，与其它运行期回调一致。
+2. 业务侧经 `EventManager` 收 `GameMessage.ApplicationPauseChanged`，不新增 `GameEntry` 静态钩子
+   （ADR-003 补遗：静态门面冻结）。
+3. 顺序固定为 组件 → 模块 → 业务：网络/埋点先完成自身挂起，模块与业务的保存发生在框架状态已确定之后。
+4. 只转发 `OnApplicationPause`，不从 `OnApplicationFocus` 推断（ADR-011：焦点只在移动端代表后台，且仅为漏发兜底；
+   保存语义按 Pause 足够，重复保存无害但没必要）。
+
+**为什么不直接给 `IFrameworkModule` 加成员**：直接实现该接口的 L3 模块会因缺成员编译失败。
+默认接口方法需要 C# 8 运行时支持，IL2CPP 下对热更程序集的可用性没有把握，不值得为一个回调冒险。
+
+**为什么检查点保存不清运行态**：切后台后玩家多半会回来，清掉运行态等于强制一次重新加载；
+检查点只是"把现在的样子先写下来"，与退出时的终结保存是两件事。
+
+**放弃了什么**：不提供"切后台时等待异步保存完成"的阻塞语义。`OnApplicationPause` 是同步回调，
+存档写盘走线程池异步完成；iOS/Android 给后台留的时间对单个小存档足够，但不做保证。
+关键数据（付费、进度）仍应在发生时即时保存，而不是攒到切后台。
+
+**残留风险**：`Analytics` 与网络层已在组件阶段处理前后台，业务若在 9009 回调里再发网络请求，
+请求可能在进程被挂起时中断——这与业务在任何时机发请求的风险相同，由 `NetworkResult.Status` 体现。

@@ -128,6 +128,26 @@ namespace Framework
         /// <summary>窗口生命周期订阅；窗口开关低频，通知时快照隔离回调内退订和嵌套导航。</summary>
         private readonly List<LifecycleSubscription> _lifecycleSubscriptions = new List<LifecycleSubscription>();
 
+        /// <summary>
+        /// 单实例窗口的在途打开任务（已 Preserve，可多方 await）。加载期间同类型的再次打开直接复用该任务，
+        /// 否则连点或"事件 + 点击"同时触发时两次调用都会越过"已打开"检查，生成两个实例并重复入栈。
+        /// </summary>
+        private readonly Dictionary<Type, UniTask<UIBaseCore>> _pendingOpens = new Dictionary<Type, UniTask<UIBaseCore>>();
+
+        /// <summary>窗口 GameObject 的来源；决定关闭时归还对象池、交还 Addressables 实例句柄还是直接销毁。</summary>
+        private enum UIObjectSource
+        {
+            /// <summary>代码工厂构建，由 UIManager 自行销毁。</summary>
+            Factory,
+            /// <summary>取自本类型对象池，须经池归还或丢弃，池才能维持活跃集合与模板引用的对账。</summary>
+            Pool,
+            /// <summary>经 ResourceManager.InstantiateAsync 创建，须 ReleaseInstance 才会归还 Addressables 实例句柄。</summary>
+            ResourceInstance,
+        }
+
+        /// <summary>窗口逻辑实例 → GameObject 来源，与 <see cref="_uiGameObjects"/> 同步增删。</summary>
+        private readonly Dictionary<UIBaseCore, UIObjectSource> _uiObjectSources = new Dictionary<UIBaseCore, UIObjectSource>();
+
         // ── 生命周期 ─────────────────────────────────────────────────────────
 
         public override void OnInit()
@@ -148,10 +168,19 @@ namespace Framework
             foreach (var blocker in _uiBlockers.Values)
                 UIBlocker.Destroy(blocker);
 
+            // 非池化窗口逐个按来源回收：池 Clear 只覆盖池内对象，ResourceInstance 来源须 ReleaseInstance 才归还句柄。
+            foreach (KeyValuePair<UIBaseCore, GameObject> pair in _uiGameObjects)
+            {
+                if (_uiObjectSources.TryGetValue(pair.Key, out UIObjectSource source) && source != UIObjectSource.Pool)
+                    DisposeUIObject(pair.Key.GetType(), pair.Value, source);
+            }
+
             foreach (var pool in _uiPools.Values) pool.Clear();
 
             _openedUIs.Clear();
             _uiGameObjects.Clear();
+            _uiObjectSources.Clear();
+            _pendingOpens.Clear();
             _uiBlockers.Clear();
             _uiStack.Clear();
             _registerInfos.Clear();
@@ -389,6 +418,7 @@ namespace Framework
                 RecycleOrDestroy(ui, type, uiObj, destroy);
                 _uiGameObjects.Remove(ui);
             }
+            _uiObjectSources.Remove(ui);
         }
 
         /// <summary>同步关闭指定类型的第一个实例。</summary>
@@ -685,20 +715,65 @@ namespace Framework
                         $"UI: id={windowId} type={uiType.Name} layer={layer}");
         }
 
+        /// <summary>
+        /// 打开窗口的统一入口：单实例窗口已打开时直接返回现有实例；加载中再次打开则 await 同一在途任务，
+        /// 保证任意时刻单实例窗口至多一份。多实例窗口每次调用独立创建。
+        /// </summary>
+        /// <param name="info">窗口注册信息。</param>
+        /// <param name="userData">透传给窗口 OnOpen 的业务数据；复用在途任务时以首个调用方的数据为准。</param>
+        /// <param name="usePool">Prefab 窗口是否经对象池取用。</param>
+        /// <returns>打开完成的窗口；加载或构建失败返回 null。</returns>
         private async UniTask<UIBaseCore> OpenUIInternalAsync(
             UIRegisterInfo info,
             object userData,
             bool usePool)
         {
             Type type = info.UIType;
-            if (!info.AllowMultiple && _openedUIs.TryGetValue(type, out List<UIBaseCore> existing)
-                                    && existing.Count > 0)
+            if (info.AllowMultiple)
+                return await OpenUICoreAsync(info, userData, usePool);
+
+            if (_openedUIs.TryGetValue(type, out List<UIBaseCore> existing) && existing.Count > 0)
             {
                 GameLog.Warning($"[UIManager] 已打开且不允许多实例: {type.Name}");
                 return existing[0];
             }
 
+            if (_pendingOpens.TryGetValue(type, out UniTask<UIBaseCore> pending))
+            {
+                GameLog.Warning($"[UIManager] 窗口正在打开，复用在途任务: {type.Name}");
+                return await pending;
+            }
+
+            // Preserve：UniTask 默认只能 await 一次，在途期间的其它调用方要共享同一结果。
+            UniTask<UIBaseCore> task = OpenUICoreAsync(info, userData, usePool).Preserve();
+            _pendingOpens[type] = task;
+            try
+            {
+                return await task;
+            }
+            finally
+            {
+                // 只有创建者登记过该任务，复用方不进入此分支，故此处移除不会误删后来者的新任务。
+                _pendingOpens.Remove(type);
+            }
+        }
+
+        /// <summary>
+        /// 实际执行一次窗口创建：取得 GameObject（代码工厂 / 对象池 / Addressables 实例化）→ 创建逻辑实例 →
+        /// 登记跟踪与导航栈 → 播放打开动画。任一步失败都按 GameObject 来源回收，不留句柄或池内悬挂对象。
+        /// </summary>
+        /// <param name="info">窗口注册信息。</param>
+        /// <param name="userData">透传给窗口 OnOpen 的业务数据。</param>
+        /// <param name="usePool">Prefab 窗口是否经对象池取用。</param>
+        /// <returns>打开完成的窗口；失败返回 null。</returns>
+        private async UniTask<UIBaseCore> OpenUICoreAsync(
+            UIRegisterInfo info,
+            object userData,
+            bool usePool)
+        {
+            Type type = info.UIType;
             GameObject uiObj;
+            UIObjectSource source;
             if (info.Factory != null)
             {
                 Transform parent = GetLayerRoot(info.Layer);
@@ -709,13 +784,18 @@ namespace Framework
                     GameLog.Error($"[UIManager] 代码 UI 构建失败: {type.Name} - {ex.Message}");
                     return null;
                 }
+                source = UIObjectSource.Factory;
+            }
+            else if (usePool)
+            {
+                uiObj = await GetUIFromPool(type, info.Address, info.Layer);
+                source = UIObjectSource.Pool;
             }
             else
             {
-                uiObj = usePool
-                    ? await GetUIFromPool(type, info.Address, info.Layer)
-                    : await Core.GameEntry.Resource.InstantiateAsync(
-                        info.Address, GetLayerCanvas(info.Layer).transform);
+                uiObj = await Core.GameEntry.Resource.InstantiateAsync(
+                    info.Address, GetLayerCanvas(info.Layer).transform);
+                source = UIObjectSource.ResourceInstance;
             }
 
             if (uiObj == null)
@@ -729,7 +809,7 @@ namespace Framework
             catch (Exception ex)
             {
                 GameLog.Error($"[UIManager] 创建窗口逻辑失败: {type.FullName} - {ex.Message}");
-                GameObject.Destroy(uiObj);
+                DisposeUIObject(type, uiObj, source);
                 return null;
             }
 
@@ -737,7 +817,7 @@ namespace Framework
             if (view == null)
             {
                 GameLog.Error($"[UIManager] 缺少 View 组件: {window.ViewType.Name}");
-                GameObject.Destroy(uiObj);
+                DisposeUIObject(type, uiObj, source);
                 return null;
             }
 
@@ -749,6 +829,7 @@ namespace Framework
             }
             list.Add(window);
             _uiGameObjects[window] = uiObj;
+            _uiObjectSources[window] = source;
 
             switch (info.StackBehavior)
             {
@@ -778,6 +859,12 @@ namespace Framework
 
             PublishLifecycle(info.Id, UIWindowPhase.Opening, window, uiObj);
             await window.OpenWithAnimAsync(userData);
+            // 打开动画期间已被关闭：Closing/Closed 已经发布过，不能再补一个 Ready 让订阅方以为窗口可交互。
+            if (!window.IsOpened)
+            {
+                GameLog.Log($"[UIManager] 打开动画期间窗口已关闭: id={info.Id} type={type.Name}");
+                return window;
+            }
             PublishLifecycle(info.Id, UIWindowPhase.Ready, window, uiObj);
             GameLog.Log($"[UIManager] 打开: id={info.Id} type={type.Name}");
             return window;
@@ -905,25 +992,53 @@ namespace Framework
         /// 根据 destroy 参数决定 UI GameObject 的归宿：
         /// <list type="bullet">
         ///   <item><description>destroy=true  → 调用 DestroyUI() 触发 OnDestroy，然后销毁 GameObject</description></item>
-        ///   <item><description>destroy=false → 优先归还对象池（SetActive=false），池不存在则 Destroy</description></item>
+        ///   <item><description>destroy=false → 取自对象池的归还池（SetActive=false），其余来源按来源销毁</description></item>
         /// </list>
+        /// 判定依据是该窗口 GameObject 的实际来源而非"该类型是否建过池"：同一类型可能既有池化打开也有
+        /// usePool:false 打开，后者交给池会被拒收而留在场景里。
         /// </summary>
         private void RecycleOrDestroy(UIBaseCore ui, Type type, GameObject uiObj, bool destroy)
         {
-            if (destroy)
+            // 缺失来源记录只可能是外部绕过 Open 流程登记的对象，按最保守的直接销毁处理。
+            UIObjectSource source = UIObjectSource.Factory;
+            if (ui != null && _uiObjectSources.TryGetValue(ui, out UIObjectSource recorded))
             {
-                ui?.DestroyUI();
-                if (uiObj != null) GameObject.Destroy(uiObj);
+                source = recorded;
+                _uiObjectSources.Remove(ui);
             }
-            else
+            if (uiObj == null) return;
+
+            if (!destroy && source == UIObjectSource.Pool && _uiPools.TryGetValue(type, out var pool))
             {
-                if (_uiPools.TryGetValue(type, out var pool) && uiObj != null)
-                    pool.Release(uiObj);
-                else if (uiObj != null)
-                {
-                    ui?.DestroyUI();
+                pool.Release(uiObj);
+                return;
+            }
+
+            ui?.DestroyUI();
+            DisposeUIObject(type, uiObj, source);
+        }
+
+        /// <summary>
+        /// 按来源彻底回收一个窗口 GameObject：池来源通知池丢弃（维持活跃集合对账）、Addressables 实例
+        /// 走 ReleaseInstance 归还实例句柄、代码工厂产物直接销毁。不触发窗口逻辑的 DestroyUI。
+        /// </summary>
+        /// <param name="type">窗口类型，用于定位对象池。</param>
+        /// <param name="uiObj">待回收的 GameObject；null 时忽略。</param>
+        /// <param name="source">该 GameObject 的来源。</param>
+        private void DisposeUIObject(Type type, GameObject uiObj, UIObjectSource source)
+        {
+            if (uiObj == null) return;
+            switch (source)
+            {
+                case UIObjectSource.Pool when _uiPools.TryGetValue(type, out var pool):
+                    pool.Discard(uiObj);
+                    break;
+                case UIObjectSource.ResourceInstance when Core.GameEntry.Resource != null:
+                    Core.GameEntry.Resource.ReleaseInstance(uiObj);
+                    break;
+                default:
                     GameObject.Destroy(uiObj);
-                }
+                    break;
             }
         }
     }

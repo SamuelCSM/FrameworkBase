@@ -22,16 +22,44 @@ namespace Framework
     /// </summary>
     public partial class ResourceManager : Core.FrameworkComponent<ResourceManager>, IResourceService
     {
-        // 资源引用计数字典（仅统计 LoadAsset/LoadAssetAsync 加载的资源句柄）
-        private Dictionary<string, int> _referenceCount = new Dictionary<string, int>();
+        /// <summary>
+        /// 一份按 (地址, 资源类型) 加载的句柄及其引用计数。
+        /// 同一地址可按不同类型加载出不同对象（图片地址按 Texture2D 取主资源、按 Sprite 取子资源），
+        /// 只按地址缓存会让第二种类型命中第一种的结果、经类型转换得到 null。
+        /// </summary>
+        private sealed class AssetEntry
+        {
+            /// <summary>资源地址。</summary>
+            public readonly string Address;
+            /// <summary>加载时请求的资源类型，同地址不同类型各占一个条目。</summary>
+            public readonly Type AssetType;
+            /// <summary>Addressables 加载句柄；引用计数归零时释放。</summary>
+            public readonly AsyncOperationHandle Handle;
+            /// <summary>当前借出次数（含仍在等待加载完成的借用方）。</summary>
+            public int RefCount;
+            /// <summary>是否仍挂在 <see cref="_assetEntries"/> 索引中；加载失败后摘除，避免新调用方复用失败句柄。</summary>
+            public bool Indexed;
+
+            /// <summary>构造条目；引用计数由调用方随后经 AcquireEntry 递增。</summary>
+            public AssetEntry(string address, Type assetType, AsyncOperationHandle handle)
+            {
+                Address = address;
+                AssetType = assetType;
+                Handle = handle;
+            }
+        }
+
+        // 地址 → 该地址下按类型区分的句柄条目（仅统计 LoadAsset/LoadAssetAsync 加载的资源句柄）
+        private readonly Dictionary<string, List<AssetEntry>> _assetEntries = new Dictionary<string, List<AssetEntry>>();
+
+        // 地址 → 借出记录（每借出一次追加一次所属条目）。无类型的 ReleaseAsset(address) 按后进先出归还，
+        // 使只知道地址的旧调用点在同地址多类型并存时仍能逐笔对账，不会少还或多还。
+        private readonly Dictionary<string, List<AssetEntry>> _acquireOrder = new Dictionary<string, List<AssetEntry>>();
 
         // 实例引用计数字典（仅统计 InstantiateAsync 创建的实例，与资源句柄计数严格分离）
         // 分离原因：实例由 Addressables 自身的实例句柄独立管理生命周期，
-        // 若与资源计数共用一个 key，会出现「ReleaseInstance 把计数减到 0、却不释放 _handleCache 句柄」的泄漏。
+        // 若与资源计数共用一个 key，会出现「ReleaseInstance 把计数减到 0、却不释放资源句柄条目」的泄漏。
         private Dictionary<string, int> _instanceCountByAddress = new Dictionary<string, int>();
-
-        // 资源句柄缓存
-        private Dictionary<string, AsyncOperationHandle> _handleCache = new Dictionary<string, AsyncOperationHandle>();
 
         // 标签预加载句柄缓存（按 label 保留，供后续释放，避免句柄泄漏）
         private Dictionary<string, AsyncOperationHandle> _labelHandleCache = new Dictionary<string, AsyncOperationHandle>();
@@ -68,12 +96,13 @@ namespace Framework
                 GameLog.Log($"ResourceManager 关闭：释放残留实例 {instances.Count} 个");
             }
 
-            // 清理所有资源
-            foreach (var handle in _handleCache.Values)
+            // 清理所有资源：每个 (地址, 类型) 条目持有一个句柄，各释放一次
+            foreach (List<AssetEntry> entries in _assetEntries.Values)
             {
-                if (handle.IsValid())
+                for (int i = 0; i < entries.Count; i++)
                 {
-                    Addressables.Release(handle);
+                    if (entries[i].Handle.IsValid())
+                        Addressables.Release(entries[i].Handle);
                 }
             }
 
@@ -86,9 +115,9 @@ namespace Framework
                 }
             }
 
-            _handleCache.Clear();
+            _assetEntries.Clear();
+            _acquireOrder.Clear();
             _labelHandleCache.Clear();
-            _referenceCount.Clear();
             _instanceCountByAddress.Clear();
             _instanceToAddress.Clear();
 
@@ -112,7 +141,7 @@ namespace Framework
             return AssetLeaseCoordinator.AcquireStartedAsync(
                 address,
                 LoadAssetAsync<T>(address),
-                ReleaseAsset,
+                ReleaseAsset<T>,
                 cancellationToken);
         }
 
@@ -145,12 +174,29 @@ namespace Framework
         }
 
         /// <summary>
-        /// 异步加载资源
+        /// 异步加载资源并借出一次引用，用完须按同地址（推荐同类型）调用 <see cref="ReleaseAsset{T}(string)"/> 归还。
+        /// 同一 (地址, 类型) 的并发请求共享一个底层句柄；不同类型各自加载，互不串用。
         /// </summary>
         /// <typeparam name="T">资源类型</typeparam>
         /// <param name="address">资源地址</param>
-        /// <returns>加载的资源</returns>
-        public async UniTask<T> LoadAssetAsync<T>(string address) where T : UnityEngine.Object
+        /// <returns>加载的资源；地址为空、加载失败或异常时返回 null（此时不占引用）。</returns>
+        public UniTask<T> LoadAssetAsync<T>(string address) where T : UnityEngine.Object
+            => LoadAssetCoreAsync<T>(address, null);
+
+        /// <summary>
+        /// 异步加载资源（带进度回调）。语义同 <see cref="LoadAssetAsync{T}(string)"/>，
+        /// 等待期间每帧回调一次进度，完成时补一次 1。
+        /// </summary>
+        public UniTask<T> LoadAssetAsync<T>(string address, Action<float> onProgress) where T : UnityEngine.Object
+            => LoadAssetCoreAsync<T>(address, onProgress);
+
+        /// <summary>
+        /// 两个异步加载重载的共同实现：命中同类型条目则借出并等待其完成，否则新建句柄登记后等待。
+        /// 失败时由把引用减到 0 的一方释放句柄，并发失败不会漏放。
+        /// </summary>
+        /// <param name="address">资源地址。</param>
+        /// <param name="onProgress">进度回调；null 时直接 await 句柄任务，不逐帧轮询。</param>
+        private async UniTask<T> LoadAssetCoreAsync<T>(string address, Action<float> onProgress) where T : UnityEngine.Object
         {
             if (string.IsNullOrEmpty(address))
             {
@@ -158,111 +204,67 @@ namespace Framework
                 return null;
             }
 
+            AssetEntry entry = FindEntry(address, typeof(T));
+            bool created = entry == null;
+            bool acquired = false;
             try
             {
-                // 命中缓存（可能仍在加载中）：增计数并等待其完成，实现并发去重
-                if (_handleCache.TryGetValue(address, out var cachedHandle))
+                if (created)
                 {
-                    AddReference(address);
-                    if (!cachedHandle.IsDone) await cachedHandle.Task;
-                    T cached = cachedHandle.Result as T;
-                    // 共享句柄加载失败：与创建者的 RollbackLoad 一致地回滚——谁把引用减到 0 谁释放底层句柄。
-                    // 修复"创建者已移缓存并把引用减到非零、命中者随后减到 0 却只减引用不释放"的并发失败句柄泄漏。
-                    if (cached == null) RollbackSharedReference(address, cachedHandle);
-                    return cached;
+                    // 先建条目并立即入索引，供等待期间的并发调用复用，避免同类型重复加载
+                    entry = new AssetEntry(address, typeof(T), Addressables.LoadAssetAsync<T>(address));
+                    IndexEntry(entry);
                 }
+                AcquireEntry(entry);
+                acquired = true;
 
-                // 未缓存：先创建句柄并立即写入缓存，供并发调用复用，避免重复加载导致句柄泄漏
-                var handle = Addressables.LoadAssetAsync<T>(address);
-                _handleCache[address] = handle;
-                AddReference(address);
+                await WaitHandleAsync(entry.Handle, onProgress);
 
-                await handle.Task;
-                T asset = handle.Result;
-
+                T asset = entry.Handle.IsValid() ? entry.Handle.Result as T : null;
                 if (asset == null)
                 {
-                    GameLog.Error($"LoadAssetAsync: 加载资源失败 - {address}");
-                    RollbackLoad(address, handle); // 回滚缓存/计数并释放失败句柄
+                    if (created) GameLog.Error($"LoadAssetAsync: 加载资源失败 - {address} <{typeof(T).Name}>");
+                    // 失败条目先摘出索引，新调用方会重新发起加载；句柄由最后一个借用方归还时释放
+                    UnindexEntry(entry);
+                    ReleaseEntry(entry);
                     return null;
                 }
 
-                GameLog.Log($"LoadAssetAsync: 加载资源成功 - {address}");
+                onProgress?.Invoke(1f);
+                if (created) GameLog.Log($"LoadAssetAsync: 加载资源成功 - {address} <{typeof(T).Name}>");
                 return asset;
             }
             catch (Exception e)
             {
                 GameLog.Error($"LoadAssetAsync: 加载资源异常 - {address}, 错误: {e.Message}");
-                // 句柄已入缓存时回滚，避免异常路径泄漏
-                if (_handleCache.TryGetValue(address, out var failed))
+                // 句柄已借出时回滚本次引用，避免异常路径泄漏；尚未借出的新建条目只需摘出索引并释放句柄
+                if (acquired)
                 {
-                    RollbackLoad(address, failed);
+                    UnindexEntry(entry);
+                    ReleaseEntry(entry);
+                }
+                else if (created && entry != null)
+                {
+                    UnindexEntry(entry);
+                    if (entry.Handle.IsValid()) Addressables.Release(entry.Handle);
                 }
                 return null;
             }
         }
 
-        /// <summary>
-        /// 异步加载资源（带进度回调）
-        /// </summary>
-        public async UniTask<T> LoadAssetAsync<T>(string address, Action<float> onProgress) where T : UnityEngine.Object
+        /// <summary>等待句柄完成；有进度回调时逐帧轮询上报，否则直接 await 任务。</summary>
+        private static async UniTask WaitHandleAsync(AsyncOperationHandle handle, Action<float> onProgress)
         {
-            if (string.IsNullOrEmpty(address))
+            if (!handle.IsValid() || handle.IsDone) return;
+            if (onProgress == null)
             {
-                GameLog.Error("LoadAssetAsync: address 不能为空");
-                return null;
+                await handle.Task;
+                return;
             }
-
-            try
+            while (!handle.IsDone)
             {
-                // 命中缓存（可能仍在加载中）：增计数，轮询等待在途完成，实现并发去重
-                if (_handleCache.TryGetValue(address, out var cachedHandle))
-                {
-                    AddReference(address);
-                    while (!cachedHandle.IsDone)
-                    {
-                        onProgress?.Invoke(cachedHandle.PercentComplete);
-                        await UniTask.Yield();
-                    }
-                    onProgress?.Invoke(1f);
-                    T cached = cachedHandle.Result as T;
-                    // 共享句柄加载失败：同上，交由 RollbackSharedReference 统一回收，避免并发失败漏释放句柄。
-                    if (cached == null) RollbackSharedReference(address, cachedHandle);
-                    return cached;
-                }
-
-                // 未缓存：先创建句柄并立即写入缓存，供并发调用复用，避免重复加载导致句柄泄漏
-                var handle = Addressables.LoadAssetAsync<T>(address);
-                _handleCache[address] = handle;
-                AddReference(address);
-
-                // 监听进度
-                while (!handle.IsDone)
-                {
-                    onProgress?.Invoke(handle.PercentComplete);
-                    await UniTask.Yield();
-                }
-
-                T asset = handle.Result;
-                if (asset == null)
-                {
-                    GameLog.Error($"LoadAssetAsync: 加载资源失败 - {address}");
-                    RollbackLoad(address, handle); // 回滚缓存/计数并释放失败句柄
-                    return null;
-                }
-
-                onProgress?.Invoke(1f);
-                GameLog.Log($"LoadAssetAsync: 加载资源成功 - {address}");
-                return asset;
-            }
-            catch (Exception e)
-            {
-                GameLog.Error($"LoadAssetAsync: 加载资源异常 - {address}, 错误: {e.Message}");
-                if (_handleCache.TryGetValue(address, out var failed))
-                {
-                    RollbackLoad(address, failed);
-                }
-                return null;
+                onProgress(handle.PercentComplete);
+                await UniTask.Yield();
             }
         }
 
@@ -271,7 +273,8 @@ namespace Framework
         #region 同步资源加载
 
         /// <summary>
-        /// 同步加载资源（仅用于已预加载的资源）
+        /// 同步加载资源（仅用于已预加载的资源）。命中同类型条目时直接借出；
+        /// 未命中会阻塞主线程同步加载并告警。
         /// </summary>
         public T LoadAsset<T>(string address) where T : UnityEngine.Object
         {
@@ -281,18 +284,17 @@ namespace Framework
                 return null;
             }
 
-            // 检查缓存
-            if (_handleCache.TryGetValue(address, out var cachedHandle))
+            AssetEntry cachedEntry = FindEntry(address, typeof(T));
+            if (cachedEntry != null)
             {
                 // 命中的共享句柄可能仍在途（由某次 LoadAssetAsync 创建但未完成）：同步 API 无法 await，
-                // 只能阻塞其完成再取值。原实现直接读 Result，在途时得到 null 却已 AddReference，造成引用超计泄漏。
-                T cached = cachedHandle.IsDone
-                    ? cachedHandle.Result as T
-                    : cachedHandle.WaitForCompletion() as T;
-                // 仅在拿到可用资源时才计一次引用；共享句柄失败不为其增引用（回收交由创建者路径）。
+                // 只能阻塞其完成再取值；仅在拿到可用资源时才借出，失败的共享句柄由其创建者路径回收。
+                T cached = cachedEntry.Handle.IsDone
+                    ? cachedEntry.Handle.Result as T
+                    : cachedEntry.Handle.WaitForCompletion() as T;
                 if (cached == null)
                     return null;
-                AddReference(address);
+                AcquireEntry(cachedEntry);
                 return cached;
             }
 
@@ -304,12 +306,13 @@ namespace Framework
 
             if (asset != null)
             {
-                _handleCache[address] = handle;
-                AddReference(address);
+                var entry = new AssetEntry(address, typeof(T), handle);
+                IndexEntry(entry);
+                AcquireEntry(entry);
             }
             else
             {
-                // 加载失败：句柄不入缓存，必须就地释放，否则同步失败路径会永久泄漏该句柄。
+                // 加载失败：句柄不入索引，必须就地释放，否则同步失败路径会永久泄漏该句柄。
                 if (handle.IsValid())
                     Addressables.Release(handle);
             }
@@ -341,6 +344,8 @@ namespace Framework
                 if (instance == null)
                 {
                     GameLog.Error($"InstantiateAsync: 实例化失败 - {address}");
+                    // 失败的实例句柄同样占着依赖包引用，不释放会让该地址所在 Bundle 永不卸载
+                    if (handle.IsValid()) Addressables.Release(handle);
                     return null;
                 }
 
@@ -384,6 +389,7 @@ namespace Framework
                 if (instance == null)
                 {
                     GameLog.Error($"InstantiateAsync: 实例化失败 - {address}");
+                    if (handle.IsValid()) Addressables.Release(handle);
                     return null;
                 }
 
@@ -545,32 +551,46 @@ namespace Framework
         #region 资源释放
 
         /// <summary>
-        /// 释放资源
+        /// 按地址归还一次资源引用。同地址只有一种类型在借时与按类型归还等价；
+        /// 多种类型并存时按借出顺序后进先出归还，总次数始终对得上。能拿到类型时优先用 <see cref="ReleaseAsset{T}(string)"/>。
         /// </summary>
         public void ReleaseAsset(string address)
         {
-            if (string.IsNullOrEmpty(address))
+            if (string.IsNullOrEmpty(address)) return;
+            if (!_acquireOrder.TryGetValue(address, out List<AssetEntry> order) || order.Count == 0)
             {
+                GameLog.Warning($"ReleaseAsset: 地址没有可归还的引用 - {address}");
                 return;
             }
+            ReleaseEntry(order[order.Count - 1]);
+        }
 
-            // 减少引用计数
-            if (!RemoveReference(address))
+        /// <summary>按 (地址, 类型) 精确归还一次资源引用，与 <see cref="LoadAssetAsync{T}(string)"/> 一一对应。</summary>
+        /// <typeparam name="T">借出时的资源类型。</typeparam>
+        /// <param name="address">资源地址。</param>
+        public void ReleaseAsset<T>(string address) where T : UnityEngine.Object
+            => ReleaseAsset(address, typeof(T));
+
+        /// <summary>按 (地址, 类型) 精确归还一次资源引用；供只在运行期持有 <see cref="Type"/> 的调用方（如资源作用域）使用。</summary>
+        /// <param name="address">资源地址。</param>
+        /// <param name="assetType">借出时的资源类型；为 null 时退化为按地址归还。</param>
+        public void ReleaseAsset(string address, Type assetType)
+        {
+            if (assetType == null)
             {
+                ReleaseAsset(address);
                 return;
             }
+            if (string.IsNullOrEmpty(address)) return;
 
-            // 引用计数为 0，释放资源
-            if (_handleCache.TryGetValue(address, out var handle))
+            // 先找索引内的条目；加载失败已摘出索引但仍有借用方的条目只能从借出记录里找
+            AssetEntry entry = FindEntry(address, assetType) ?? FindAcquired(address, assetType);
+            if (entry == null)
             {
-                if (handle.IsValid())
-                {
-                    Addressables.Release(handle);
-                }
-                
-                _handleCache.Remove(address);
-                GameLog.Log($"ReleaseAsset: 释放资源 - {address}");
+                GameLog.Warning($"ReleaseAsset: 没有可归还的引用 - {address} <{assetType.Name}>");
+                return;
             }
+            ReleaseEntry(entry);
         }
 
         /// <summary>
@@ -627,87 +647,84 @@ namespace Framework
 
         #region 引用计数管理
 
-        /// <summary>
-        /// 增加引用计数
-        /// </summary>
-        private void AddReference(string address)
+        /// <summary>在索引中查找指定 (地址, 类型) 的条目；未找到返回 null。</summary>
+        private AssetEntry FindEntry(string address, Type assetType)
         {
-            if (_referenceCount.ContainsKey(address))
+            if (!_assetEntries.TryGetValue(address, out List<AssetEntry> entries)) return null;
+            for (int i = 0; i < entries.Count; i++)
             {
-                _referenceCount[address]++;
+                if (entries[i].AssetType == assetType) return entries[i];
             }
-            else
+            return null;
+        }
+
+        /// <summary>在借出记录中从后往前查找指定类型的条目，覆盖已摘出索引但仍被借用的失败条目。</summary>
+        private AssetEntry FindAcquired(string address, Type assetType)
+        {
+            if (!_acquireOrder.TryGetValue(address, out List<AssetEntry> order)) return null;
+            for (int i = order.Count - 1; i >= 0; i--)
             {
-                _referenceCount[address] = 1;
+                if (order[i].AssetType == assetType) return order[i];
             }
+            return null;
+        }
+
+        /// <summary>把条目挂入索引，使后续同类型请求可复用其句柄。</summary>
+        private void IndexEntry(AssetEntry entry)
+        {
+            if (!_assetEntries.TryGetValue(entry.Address, out List<AssetEntry> entries))
+            {
+                entries = new List<AssetEntry>(1);
+                _assetEntries[entry.Address] = entries;
+            }
+            entries.Add(entry);
+            entry.Indexed = true;
+        }
+
+        /// <summary>把条目摘出索引（不动引用计数与句柄）；幂等。</summary>
+        private void UnindexEntry(AssetEntry entry)
+        {
+            if (!entry.Indexed) return;
+            entry.Indexed = false;
+            if (!_assetEntries.TryGetValue(entry.Address, out List<AssetEntry> entries)) return;
+            entries.Remove(entry);
+            if (entries.Count == 0) _assetEntries.Remove(entry.Address);
+        }
+
+        /// <summary>借出一次：引用计数加一，并在该地址的借出记录末尾登记。</summary>
+        private void AcquireEntry(AssetEntry entry)
+        {
+            entry.RefCount++;
+            if (!_acquireOrder.TryGetValue(entry.Address, out List<AssetEntry> order))
+            {
+                order = new List<AssetEntry>(1);
+                _acquireOrder[entry.Address] = order;
+            }
+            order.Add(entry);
         }
 
         /// <summary>
-        /// 减少引用计数
+        /// 归还一次：引用计数减一并划掉一笔借出记录；归零时摘出索引并释放底层句柄。
+        /// 谁把引用减到 0 谁释放，失败与成功路径共用这一处，并发场景下句柄恰好释放一次。
         /// </summary>
-        /// <returns>引用计数是否为 0</returns>
-        private bool RemoveReference(string address)
+        private void ReleaseEntry(AssetEntry entry)
         {
-            if (!_referenceCount.ContainsKey(address))
+            if (entry.RefCount <= 0) return;
+            entry.RefCount--;
+
+            if (_acquireOrder.TryGetValue(entry.Address, out List<AssetEntry> order))
             {
-                return false;
+                int index = order.LastIndexOf(entry);
+                if (index >= 0) order.RemoveAt(index);
+                if (order.Count == 0) _acquireOrder.Remove(entry.Address);
             }
 
-            _referenceCount[address]--;
-            
-            if (_referenceCount[address] <= 0)
-            {
-                _referenceCount.Remove(address);
-                return true;
-            }
+            if (entry.RefCount > 0) return;
 
-            return false;
-        }
-
-        /// <summary>
-        /// 回滚一次失败/异常的加载：移除句柄缓存与本次引用计数；
-        /// 仅当该地址再无任何引用时才释放句柄，避免拔掉并发调用方仍在等待的句柄。
-        /// </summary>
-        /// <param name="address">资源地址。</param>
-        /// <param name="handle">本次加载创建的句柄。</param>
-        private void RollbackLoad(string address, AsyncOperationHandle handle)
-        {
-            _handleCache.Remove(address);
-            bool noRefsLeft = RemoveReference(address);
-            if (noRefsLeft && handle.IsValid())
-            {
-                Addressables.Release(handle);
-            }
-        }
-
-        /// <summary>
-        /// 命中共享句柄却未取得可用资源（加载失败）时的回收，与 <see cref="RollbackLoad"/> 语义统一：
-        /// 谁把引用减到 0，谁负责移除缓存并释放底层句柄。修复并发失败下"创建者已移缓存、命中者减到 0
-        /// 却只减引用不释放句柄"的泄漏。必须传入调用方自己 await 的句柄，因为缓存此刻可能已被创建者回滚移除，
-        /// 从缓存重新查会取不到而漏释放。
-        /// </summary>
-        /// <param name="address">资源地址。</param>
-        /// <param name="sharedHandle">调用方等待过的共享句柄。</param>
-        private void RollbackSharedReference(string address, AsyncOperationHandle sharedHandle)
-        {
-            bool noRefsLeft = RemoveReference(address);
-            if (!noRefsLeft)
-            {
-                return;
-            }
-
-            // 本次调用把引用清零：缓存可能仍指向该失败句柄（无人回滚过），也可能已被创建者移除，
-            // 或已被新一轮加载替换成别的句柄。仅当仍指向同一句柄时才由此处移除，避免误删新句柄的缓存项。
-            if (_handleCache.TryGetValue(address, out var cached) && cached.Equals(sharedHandle))
-            {
-                _handleCache.Remove(address);
-            }
-
-            // 释放与缓存是否命中无关：只要本次把引用清零且句柄有效，就必须归还，避免并发失败漏释放。
-            if (sharedHandle.IsValid())
-            {
-                Addressables.Release(sharedHandle);
-            }
+            UnindexEntry(entry);
+            if (entry.Handle.IsValid())
+                Addressables.Release(entry.Handle);
+            GameLog.Log($"ReleaseAsset: 释放资源 - {entry.Address} <{entry.AssetType.Name}>");
         }
 
         /// <summary>
@@ -741,11 +758,11 @@ namespace Framework
         }
 
         /// <summary>
-        /// 获取资源引用计数（仅 LoadAsset/LoadAssetAsync 加载的资源句柄）
+        /// 获取地址的资源引用计数（该地址下全部类型的借出次数之和，仅 LoadAsset/LoadAssetAsync 加载的资源句柄）
         /// </summary>
         public int GetReferenceCount(string address)
         {
-            return _referenceCount.TryGetValue(address, out var count) ? count : 0;
+            return _acquireOrder.TryGetValue(address, out List<AssetEntry> order) ? order.Count : 0;
         }
 
         /// <summary>
@@ -775,7 +792,15 @@ namespace Framework
         #region 诊断信息（性能 HUD / 泄漏排查用）
 
         /// <summary>存活的资源句柄数（LoadAsset 系加载、尚未释放到 0 的地址数）。</summary>
-        public int LiveAssetHandleCount => _handleCache.Count;
+        public int LiveAssetHandleCount
+        {
+            get
+            {
+                int total = 0;
+                foreach (List<AssetEntry> entries in _assetEntries.Values) total += entries.Count;
+                return total;
+            }
+        }
 
         /// <summary>存活的实例数（InstantiateAsync 创建、尚未 ReleaseInstance）。</summary>
         public int LiveInstanceCount => _instanceToAddress.Count;
@@ -793,15 +818,16 @@ namespace Framework
         public void PrintLoadedAssets()
         {
             GameLog.Log("=== 已加载资源列表 ===");
-            foreach (var kvp in _referenceCount)
+            foreach (List<AssetEntry> entries in _assetEntries.Values)
             {
-                GameLog.Log($"  [资源] {kvp.Key} - 引用计数: {kvp.Value}");
+                foreach (AssetEntry entry in entries)
+                    GameLog.Log($"  [资源] {entry.Address} <{entry.AssetType.Name}> - 引用计数: {entry.RefCount}");
             }
             foreach (var kvp in _instanceCountByAddress)
             {
                 GameLog.Log($"  [实例] {kvp.Key} - 实例计数: {kvp.Value}");
             }
-            GameLog.Log($"总计: 资源 {_referenceCount.Count} 个 / 实例地址 {_instanceCountByAddress.Count} 个");
+            GameLog.Log($"总计: 资源句柄 {LiveAssetHandleCount} 个 / 实例地址 {_instanceCountByAddress.Count} 个");
         }
 
         #endregion

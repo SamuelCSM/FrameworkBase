@@ -7,6 +7,21 @@
 
 ### 新增
 
+- **前后台切换进入模块与业务契约（ADR-013）**：新增可选模块接口 `IFrameworkModuleAppLifecycle`
+  （`FrameworkModuleBase` 默认空实现）与 `FrameworkModuleHost.BroadcastApplicationPause`；
+  `GameEntry.OnApplicationPause` 按 组件 → 模块 → `GameMessage.ApplicationPauseChanged`（9009，参数 bool）顺序转发。
+  红点模块切后台时做已看版本检查点保存（不清运行态）并尽力回推 ServerAccount 待推进度。
+
+- **可观察值 `BindableProperty<T>` / `IReadOnlyBindableProperty<T>`（Foundation，纯 C#）**：值变化才通知、
+  订阅可立即回调、写时复制订阅表（通知零分配、回调内增删安全）、通知中重入写入统一以最新值再通知一轮、
+  订阅者异常隔离、互相改写成环时有限轮截断并报告。`UIBase` 新增 `Bind(property, apply)` 与
+  `AutoDispose(disposable)`，窗口关闭时自动解绑。EditMode 9 例。
+
+- **分帧预算调度器 `FrameBudgetScheduler`（Foundation，纯 C#）**：把批量主线程工作按每帧毫秒预算摊开执行，
+  支持一次性动作 / 可分步任务 / 可等待的 `RunAsync`，优先级 + 同级 FIFO，分步任务预算耗尽停在队首续跑，
+  每帧至少执行一个单元防饿死，可设单帧单元上限。`FrameBudgetScheduler.Shared` 挂 UniTask PlayerLoop 自动推进；
+  时钟可注入，EditMode 9 例。
+
 - **特效池化管理 `VfxManager`（opt-in，唯一"引擎能力"缺口补齐）**：架在框架既有 `IGameObjectProvider`
   池化取还之上，补三件缺口——① 按时长/粒子系统自动回收；② 跟随目标；③ 按 `DeviceTier` 的同屏并发上限
   削峰（新增纯映射 `DeviceTierResourceTuning.MaxConcurrentEffects`：Low=16/Mid=32/High=64，超上限即丢弃，
@@ -235,6 +250,23 @@
 - 文档：`ARCHITECTURE_DECISIONS.md` 新增 **ADR-005**（可信多 CDN 回退的安全边界——Host 不属于内容身份；同批磁盘失败关闭/缓存治理/网络生命周期不变量一并沉淀）；新增运维向 `HotUpdate/HOTUPDATE_RELEASE_GUIDE.md`（CDN 配置规则、磁盘/缓存错误码 `STORAGE_E_*`、前后台恢复参数与排障速查）。
 
 ### 修复
+
+- **UI：单实例窗口并发打开会生成两份实例**：加载期间的重复 `OpenUIAsync`（连点、事件与点击同时触发）都越过
+  "已打开"检查，各自实例化并重复入栈。改为按类型 single-flight，复用在途打开任务。
+- **UI：非池化窗口关闭时 Addressables 实例句柄泄漏**：`usePool:false` 打开的窗口经 `ResourceManager.InstantiateAsync`
+  创建，关闭时却直接 `Destroy`，实例句柄与依赖包永不释放；同类型建过池时还会被池拒收而残留在场景里。
+  改为按 GameObject 实际来源（池 / Addressables 实例 / 代码工厂）回收；`GameObjectPool` 新增 `Discard`。
+- **UI：打开动画期间被关闭仍回调 `OnOpenReady` 并发布 Ready**：业务会在已关闭窗口上启动计时器/请求。
+- **场景：存在未激活的预加载时，任何后续场景加载永久卡住**：`activateOnLoad=false` 的预加载在引擎侧挂起，
+  后续场景异步操作全部排在其后；`CancelPreload` 只释放 Addressables 句柄、不结束引擎操作，同样卡死。
+  改为加载其它场景前先激活并卸载未激活预加载，同一时刻至多一个预加载。
+- **场景：激活预加载场景时忽略 Single 语义**：预加载固定 Additive，激活后旧场景（相机/监听器/逻辑）一直叠在后面运行。
+  现补齐"设为活动场景 + 卸载其余场景"；Single 加载后同步清理已被 Addressables 释放的旧句柄条目。
+- **资源：缓存只按地址、不分类型**：预加载为 `Object` 后按 `Sprite` 取同一地址得到 null（命中 Texture2D 主资源）。
+  改为按 (地址, 类型) 缓存与计数；新增 `ReleaseAsset<T>` / `ReleaseAsset(address, Type)`，`AssetLease` 与
+  `ResourceScope` 按类型精确归还，无类型 `ReleaseAsset(address)` 按借出顺序后进先出保持对账。
+- **资源：实例化失败的句柄未释放**；**对象池 `Clear` 与在途模板加载竞态多占一份引用**（加模板世代号）。
+- **红点：已看版本只在登出/退出时落盘**：移动端切后台被系统杀进程时不触发退出，已读红点重启后重新亮起（见 ADR-013）。
 
 - ConfigManager 首装路径去噪：初始化时持久化数据库尚不存在属正常序列（LaunchFlow 随后从首包安装），该提示从 Warning 降为普通日志；「安装后仍无可用库」保持 Warning/Error。此前该噪声被验收器清库路径不对（未删真实的 `{persistentDataPath}/config.db`）掩盖，真实首装设备每次都会打出一条告警。
 - AudioManager 改用 `AssetLease<AudioClip>` 记录每次播放所有权；自然结束、Stop/StopAll、Shutdown、加载取消/失败均幂等归还，且代际安全 Handle 阻止池化 AudioSource 被旧引用误操作。

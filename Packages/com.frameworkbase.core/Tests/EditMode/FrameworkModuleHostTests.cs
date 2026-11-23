@@ -55,6 +55,8 @@ namespace Framework.Tests
 
             public override void OnAccountExit() => Enter(nameof(OnAccountExit));
 
+            public override void OnApplicationPause(bool isPaused) => Enter($"{nameof(OnApplicationPause)}:{isPaused}");
+
             public override void OnLateUpdate(float deltaTime) => Enter(nameof(OnLateUpdate));
 
             public override void Dispose()
@@ -130,6 +132,42 @@ namespace Framework.Tests
             CollectionAssert.Contains(good.Calls, nameof(FrameworkModuleBase.OnLateUpdate));
             // 运行期失败不标记 Faulted：帧回调偶发异常不应让模块永久停摆。
             Assert.IsFalse(host.IsFaulted(bad));
+        }
+
+        [Test]
+        public void 前后台广播_只达实现契约的模块_异常隔离_跳过Faulted()
+        {
+            var bad = new ProbeModule("bad", $"{nameof(FrameworkModuleBase.OnApplicationPause)}:True");
+            var good = new ProbeModule("good");
+            var plain = new PlainModule();
+            var faulted = new ProbeModule("faulted", nameof(FrameworkModuleBase.StartAsync));
+            FrameworkModuleHost host = NewSilentHost();
+            host.Use(bad).Use(good).Use(plain).Use(faulted);
+            host.RegisterCapabilities();
+            Assert.Throws<InvalidOperationException>(() => Wait(host.StartAsync()));
+
+            Assert.DoesNotThrow(() => host.BroadcastApplicationPause(true));
+            host.BroadcastApplicationPause(false);
+
+            CollectionAssert.Contains(good.Calls, $"{nameof(FrameworkModuleBase.OnApplicationPause)}:True");
+            CollectionAssert.Contains(good.Calls, $"{nameof(FrameworkModuleBase.OnApplicationPause)}:False");
+            CollectionAssert.Contains(bad.Calls, $"{nameof(FrameworkModuleBase.OnApplicationPause)}:False",
+                "单次回调异常不影响该模块后续接收前后台通知");
+            CollectionAssert.DoesNotContain(faulted.Calls, $"{nameof(FrameworkModuleBase.OnApplicationPause)}:True");
+            Assert.AreEqual(0, plain.Calls, "只实现 IFrameworkModule 的模块不受影响");
+        }
+
+        /// <summary>只实现基础契约、不实现前后台契约的模块，验证宿主按接口探测而非强制要求。</summary>
+        private sealed class PlainModule : IFrameworkModule
+        {
+            public int Calls;
+            public void RegisterCapabilities() { }
+            public UniTask StartAsync() => UniTask.CompletedTask;
+            public void OnLowMemory() { }
+            public UniTask OnAccountEnterAsync(CancellationToken cancellationToken) => UniTask.CompletedTask;
+            public void OnAccountExit() { }
+            public void OnLateUpdate(float deltaTime) { }
+            public void Dispose() { }
         }
 
         [Test]

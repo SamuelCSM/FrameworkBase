@@ -46,8 +46,23 @@ namespace Framework.Core
         void OnLateUpdate(float deltaTime);
     }
 
+    /// <summary>
+    /// 模块可选的应用前后台契约（ADR-013）。单独成接口而不并入 <see cref="IFrameworkModule"/>：
+    /// 直接实现 <see cref="IFrameworkModule"/> 的既有模块无需改动即可继续编译，需要的模块按需实现。
+    /// </summary>
+    public interface IFrameworkModuleAppLifecycle
+    {
+        /// <summary>
+        /// 应用进入后台（true）/ 回到前台（false）。移动端进入后台后进程随时可能被系统直接杀掉、
+        /// 不再有任何退出回调，因此"账号退出时才落盘"的状态必须在 isPaused=true 时先做一次检查点保存。
+        /// 须快速返回，异常被宿主隔离。
+        /// </summary>
+        /// <param name="isPaused">true=进入后台，false=回到前台。</param>
+        void OnApplicationPause(bool isPaused);
+    }
+
     /// <summary>模块默认基类：按需覆盖，未覆盖的阶段为空操作。引导等纯事件驱动模块只覆盖前两阶段即可。</summary>
-    public abstract class FrameworkModuleBase : IFrameworkModule
+    public abstract class FrameworkModuleBase : IFrameworkModule, IFrameworkModuleAppLifecycle
     {
         /// <summary>Phase 1：注册能力处理器。默认空实现。</summary>
         public virtual void RegisterCapabilities() { }
@@ -66,6 +81,9 @@ namespace Framework.Core
 
         /// <summary>每帧结算。默认空实现（模块无逐帧需求时无需覆盖）。</summary>
         public virtual void OnLateUpdate(float deltaTime) { }
+
+        /// <summary>前后台切换。默认空实现（模块无需在切后台时做检查点保存时无需覆盖）。</summary>
+        public virtual void OnApplicationPause(bool isPaused) { }
 
         /// <summary>释放模块资源。默认空实现。</summary>
         public virtual void Dispose() { }
@@ -171,6 +189,22 @@ namespace Framework.Core
                 if (_faulted.Contains(_modules[i])) continue;
                 try { _modules[i].OnLowMemory(); }
                 catch (Exception ex) { Report("OnLowMemory", _modules[i], ex); }
+            }
+        }
+
+        /// <summary>
+        /// 广播前后台切换到实现了 <see cref="IFrameworkModuleAppLifecycle"/> 的模块（运行阶段：异常隔离，跳过 Faulted）。
+        /// 由组合根在 Unity 的 OnApplicationPause 中调用（ADR-013）。
+        /// </summary>
+        /// <param name="isPaused">true=进入后台，false=回到前台。</param>
+        public void BroadcastApplicationPause(bool isPaused)
+        {
+            for (int i = 0; i < _modules.Count; i++)
+            {
+                if (_faulted.Contains(_modules[i])) continue;
+                if (!(_modules[i] is IFrameworkModuleAppLifecycle aware)) continue;
+                try { aware.OnApplicationPause(isPaused); }
+                catch (Exception ex) { Report("OnApplicationPause", _modules[i], ex); }
             }
         }
 

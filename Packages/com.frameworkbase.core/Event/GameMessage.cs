@@ -23,6 +23,12 @@ namespace Framework
         /// <summary>隐私同意状态变化，参数：int acceptedPolicyVersion（0 = 撤回/未同意）。</summary>
         PrivacyConsentChanged = 9008,
 
+        /// <summary>
+        /// 应用前后台切换，参数：bool isPaused（true = 进入后台）。在框架组件与中间层模块之后发布（ADR-013）。
+        /// 移动端进入后台后进程可能被系统直接杀掉、不再触发退出流程，业务须在 isPaused=true 时保存关键状态。
+        /// </summary>
+        ApplicationPauseChanged = 9009,
+
         // ==================== 玩家与登录消息：10000-10999 ====================
 
         /// <summary>玩家登录成功。</summary>
