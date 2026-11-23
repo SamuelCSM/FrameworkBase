@@ -36,6 +36,8 @@ namespace Framework.UI
             var fallbacks = TMP_Settings.fallbackFontAssets;
             if (fallbacks != null && !fallbacks.Contains(fontAsset))
             {
+                // 与 TmpDynamicFontPrimer 同为 BeforeSceneLoad，先后不定：自己挂入的字体自己预热
+                TmpDynamicFontPrimer.Prime(fontAsset);
                 fallbacks.Add(fontAsset);
                 GameLog.Log($"[DevCjkFontFallback] 已挂载开发期 CJK 回退字体：{fontAsset.name}");
             }

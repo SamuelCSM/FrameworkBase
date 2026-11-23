@@ -2,6 +2,8 @@
     "name": "Game.Template.Tests.EditMode",
     "rootNamespace": "Game.Template.Tests",
     "references": [
+        "Unity.TextMeshPro",
+        "Framework",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],
