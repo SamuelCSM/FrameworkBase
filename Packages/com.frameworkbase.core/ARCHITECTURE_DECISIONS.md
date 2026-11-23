@@ -982,3 +982,53 @@ UniTask + Unity.Addressables + Unity.ResourceManager + Unity.TextMeshPro + Unity
 
 **残留风险**：`Analytics` 与网络层已在组件阶段处理前后台，业务若在 9009 回调里再发网络请求，
 请求可能在进程被挂起时中断——这与业务在任何时机发请求的风险相同，由 `NetworkResult.Status` 体现。
+
+---
+
+## ADR-014：确定性模拟原语独立为零依赖叶子程序集 `Framework.Determinism`（2026-11-23）
+
+**状态**：已实施。`Determinism/`（`Framework.Determinism.asmdef`，`noEngineReferences: true`，零引用）
+提供 `Fix64` / `FixVector2` / `DeterministicRandom` / `StateHasher` / `TickCommandQueue<T>` /
+`FixedStepAccumulator`；`Tools/ci/check-asmdef-deps.ps1` 以 R7 固化"零引用、无引擎"。
+
+**背景**：框架面向"强联网、长期运营"的移动项目，但缺少实时对战最底层的一块——
+可在多端逐位复现的模拟原语。实时对战（帧同步、服务端校验、录像回放、断线重连追帧）的共同前提是：
+同一初始状态 + 同一指令序列 ⇒ 同一结果。`float` 运算在不同 CPU/编译器/IL2CPP 优化下不保证逐位一致，
+`System.Random` 的算法不属于 .NET 契约、跨运行时可能不同，`Dictionary` 的遍历序在删除后不稳定。
+这三处任何一处混进逻辑层，联机就会在若干分钟后静默不同步，且极难复现。
+首个落地方是 L3 实时对战业务（建筑产兵 + 自动推进的 1v1），后续的服务端校验也要跑同一份逻辑。
+
+**决策**：
+
+1. 新建叶子程序集 `Framework.Determinism`：`noEngineReferences: true`、`references` 为空、命名空间
+   `Framework.Determinism`。只放与玩法无关的确定性原语：
+   - `Fix64`：Q47.16 定点数（`long` 原始值、16 位小数），四则/比较/取整/整数开方全部为整数运算；
+   - `FixVector2`：二维定点向量（长度、归一化、`MoveTowards`）；
+   - `DeterministicRandom`：PCG32，算法写死在本仓库，状态可导出/恢复以支持快照；
+   - `StateHasher`：FNV-1a 64 位状态摘要，供"每 N 帧对一次哈希"的不同步检测；
+   - `TickCommandQueue<T>`：按逻辑帧排队的指令表，同帧内按 (发出方, 发出方内序号) 稳定排序，迟到指令拒收；
+   - `FixedStepAccumulator`：把渲染帧的真实耗时折算成"本帧该推进几个逻辑帧"，带追帧上限与插值系数。
+2. 门禁 R7：该程序集必须零引用、无引擎引用；其余规则按 rank 0 的核心层处理。
+3. 业务的战斗逻辑程序集只引用 `Framework.Determinism`（不引用 `Framework` / `Foundation` / UnityEngine），
+   从而可原样编进服务端（ServerBase 以源码链接方式共享）。
+
+**为什么不放进 `Framework.Foundation`**：Foundation 引用 UniTask 且未声明无引擎，放进去等于让服务端
+也得拖上 UniTask/UnityEngine 的编译依赖。ADR-003 补遗"边界硬化优先改可见性而非拆 asmdef"针对的是
+同一职责内的过度拆分；这里的切分依据是**编译目标不同**（需要脱离 Unity 编译），不是可见性问题。
+
+**为什么是 Q47.16 而不是 Q31.32**：乘法用 `long × long` 后右移，Q47.16 下只要两乘数之积的真实值
+小于 2^31 就不溢出，足够覆盖地图坐标、血量、伤害倍率；Q31.32 精度更高，但乘法需要 128 位中间值，
+C# 9 下要手写拆分乘法，热路径更慢且更容易写错。16 位小数（约 1.5e-5）对 RTS 级的移动与伤害足够。
+
+**放弃了什么**：
+- 不提供三角函数。逻辑层只需要"朝目标移动"与距离比较，朝向角度归表现层用 `float` 自行计算；
+  真有旋转需求时再补查表实现。
+- 乘法溢出不做运行时检查（检查本身确定，但会让热路径多一次分支）。约束写在 `Fix64` 注释里，
+  由业务在数值设计期保证量级。
+- `TickCommandQueue` 不负责网络收发与补帧，只负责"同一批指令在各端以同一顺序生效"。
+
+**残留风险**：
+- 确定性还取决于业务侧纪律：逻辑层不得读 `UnityEngine.Time`、不得遍历 `Dictionary`/`HashSet` 决定
+  行为顺序、不得用 `float`。程序集零引用只能挡住前两者中的引擎部分，`float` 仍需代码评审把关；
+  业务逻辑程序集宜配一条"每帧状态哈希 + 同输入双跑对比"的 EditMode 测试做兜底。
+- `ToDouble`/`ToFloat` 仅供表现层和调试，若被写回逻辑状态会重新引入浮点。

@@ -7,6 +7,13 @@
 
 ### 新增
 
+- **确定性模拟原语 `Framework.Determinism`（ADR-014，零依赖叶子程序集，`noEngineReferences`）**：
+  Q47.16 定点数 `Fix64`（整数四则/取整/逐位开方）、`FixVector2`（长度/归一化/`MoveTowards`）、
+  PCG32 `DeterministicRandom`（与官方序列逐位一致，状态可导出恢复）、FNV-1a `StateHasher`（不同步检测）、
+  `TickCommandQueue<T>`（同帧按发出方+到达序稳定排序、迟到拒收、跳帧丢弃）、`FixedStepAccumulator`
+  （真实耗时折算逻辑帧数，带追帧上限与插值系数）。asmdef 门禁新增 R7：该程序集必须零引用且无引擎引用，
+  保证战斗逻辑可原样编进服务端。EditMode 20 例，黄金值经独立实现交叉复算。
+
 - **前后台切换进入模块与业务契约（ADR-013）**：新增可选模块接口 `IFrameworkModuleAppLifecycle`
   （`FrameworkModuleBase` 默认空实现）与 `FrameworkModuleHost.BroadcastApplicationPause`；
   `GameEntry.OnApplicationPause` 按 组件 → 模块 → `GameMessage.ApplicationPauseChanged`（9009，参数 bool）顺序转发。
