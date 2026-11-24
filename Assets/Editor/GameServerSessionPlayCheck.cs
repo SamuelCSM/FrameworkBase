@@ -37,6 +37,12 @@ namespace Game.Editor
         private const string LaunchScene = "Assets/Scenes/Launch.unity";
         private const float TimeoutSecs = 180f;
 
+        /// <summary>
+        /// 只有经 <see cref="Run"/> 发起的 Play 才挂钩轮询；SessionState 跨域重载保留、编辑器关闭即清。
+        /// 不设此闸门时，手动进 Play 也会被挂上 180 秒超时并被强制退出 Play。
+        /// </summary>
+        private const string ActiveKey = "GameServerSessionPlayCheck_Active";
+
         /// <summary>心跳往返采样需要时间，校时不会在连上瞬间就绪，故给出独立的等待窗口。</summary>
         private const float SyncWaitSecs = 45f;
 
@@ -84,6 +90,7 @@ namespace Game.Editor
             Debug.Log($"[GameServerSessionCheck] 目标服务端 {config.GameServerHost}:{config.GameServerPort}" +
                       $"（Auth={config.AuthServerUrl}），打开 Launch 场景进入 Play...");
             EditorSceneManager.OpenScene(LaunchScene, OpenSceneMode.Single);
+            SessionState.SetBool(ActiveKey, true);
             EditorApplication.EnterPlaymode();
         }
 
@@ -105,10 +112,15 @@ namespace Game.Editor
             Application.logMessageReceived -= OnLog;
         }
 
-        /// <summary>Play 进入后经域重载重建轮询与日志钩子（静态状态不跨域重载保留）。</summary>
+        /// <summary>
+        /// 由 <see cref="Run"/> 发起的 Play 进入后，经域重载重建轮询与日志钩子（静态状态不跨域重载保留）。
+        /// 手动进入的 Play 不挂钩。
+        /// </summary>
         [InitializeOnLoadMethod]
         private static void HookAfterDomainReload()
         {
+            if (!SessionState.GetBool(ActiveKey, false))
+                return;
             if (!EditorApplication.isPlayingOrWillChangePlaymode)
                 return;
 
@@ -248,6 +260,7 @@ namespace Game.Editor
         /// <summary>汇总断言、打哨兵行并收尾；batchmode 下直接以退出码退出。</summary>
         private static void Finish()
         {
+            SessionState.SetBool(ActiveKey, false);
             EditorApplication.update -= OnUpdate;
             Application.logMessageReceived -= OnLog;
 
