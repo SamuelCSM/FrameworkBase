@@ -9,6 +9,7 @@
         "Framework.Protocol.Abstractions",
         "Framework.Editor",
         "UniTask",
+        "Unity.TextMeshPro",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

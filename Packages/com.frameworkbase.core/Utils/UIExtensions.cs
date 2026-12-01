@@ -80,6 +80,7 @@ namespace Framework
 
             UnityAction wrapped = () =>
             {
+                if (UIEventListener.ConsumeClickSuppression(btn.gameObject)) return;
                 UITracker.Record(btn.gameObject, UIEventType.Click);
                 action.Invoke();
             };
@@ -87,12 +88,13 @@ namespace Framework
             btn.onClick.AddListener(wrapped);
         }
 
-        /// <summary>追加点击监听（不清除已有监听，自动埋点）</summary>
+        /// <summary>追加点击监听（不清除已有监听，自动埋点；已触发长按或拖拽时同样抑制当次点击）</summary>
         public static void AppendClick(this Button btn, UnityAction action)
         {
             if (btn == null) return;
             btn.onClick.AddListener(() =>
             {
+                if (UIEventListener.ConsumeClickSuppression(btn.gameObject)) return;
                 UITracker.Record(btn.gameObject, UIEventType.Click);
                 action?.Invoke();
             });
@@ -330,17 +332,153 @@ namespace Framework
             label.text = Language.Get(key, args);
         }
 
-        /// <summary>设置 TMP 文字（int 重载，避免装箱）</summary>
+        /// <summary>缓存单个 <see cref="TMP_Text"/> 最近一次通过数值扩展写入的格式与原始值，避免高频 HUD 每帧分配字符串。</summary>
+        private sealed class NumericTextCache
+        {
+            public byte Kind;
+            public long First;
+            public long Second;
+            public string LastText;
+        }
+
+        private const byte NumericKindInt = 1;
+        private const byte NumericKindLong = 2;
+        private const byte NumericKindPair = 3;
+        private const byte NumericKindClock = 4;
+        private const int SmallIntCacheSize = 2049;
+
+        private static readonly string[] _smallIntStrings = BuildSmallIntStrings();
+        private static readonly ConditionalWeakTable<TMP_Text, NumericTextCache> _numericCaches =
+            new ConditionalWeakTable<TMP_Text, NumericTextCache>();
+
+        /// <summary>预生成常见非负整数字符串表（0..2048），覆盖费用、人口、库存、倒计时等高频数值展示。</summary>
+        private static string[] BuildSmallIntStrings()
+        {
+            var table = new string[SmallIntCacheSize];
+            for (int i = 0; i < SmallIntCacheSize; i++)
+            {
+                table[i] = i.ToString();
+            }
+
+            return table;
+        }
+
+        /// <summary>取非负小整数的预缓存字符串；超出缓存范围时退回常规格式化。</summary>
+        private static string FormatCachedInt(int value)
+            => (uint)value < SmallIntCacheSize ? _smallIntStrings[value] : value.ToString();
+
+        /// <summary>设置 TMP 整数文字（含最近值脏检查与小整数字符串复用，值未变时零堆分配）。</summary>
+        /// <param name="label">目标文本组件。</param>
+        /// <param name="value">要显示的整数值。</param>
         public static void SetText(this TMP_Text label, int value)
-            => label.SetText(value.ToString());
+        {
+            if (label == null) return;
+            NumericTextCache cache = _numericCaches.GetOrCreateValue(label);
+            if (cache.Kind == NumericKindInt && cache.First == value && ReferenceEquals(label.text, cache.LastText))
+            {
+                return;
+            }
 
-        /// <summary>设置 TMP 文字（long 重载）</summary>
+            string formatted = FormatCachedInt(value);
+            cache.Kind = NumericKindInt;
+            cache.First = value;
+            cache.Second = 0;
+            cache.LastText = formatted;
+            if (label.text != formatted)
+            {
+                label.text = formatted;
+            }
+        }
+
+        /// <summary>设置 TMP 长整数文字（含最近值脏检查，值未变时零堆分配）。</summary>
+        /// <param name="label">目标文本组件。</param>
+        /// <param name="value">要显示的长整数值。</param>
         public static void SetText(this TMP_Text label, long value)
-            => label.SetText(value.ToString());
+        {
+            if (label == null) return;
+            NumericTextCache cache = _numericCaches.GetOrCreateValue(label);
+            if (cache.Kind == NumericKindLong && cache.First == value && ReferenceEquals(label.text, cache.LastText))
+            {
+                return;
+            }
 
-        /// <summary>设置 TMP 文字（float 重载，可指定格式）</summary>
+            string formatted = value >= 0 && value < SmallIntCacheSize
+                ? _smallIntStrings[(int)value]
+                : value.ToString();
+            cache.Kind = NumericKindLong;
+            cache.First = value;
+            cache.Second = 0;
+            cache.LastText = formatted;
+            if (label.text != formatted)
+            {
+                label.text = formatted;
+            }
+        }
+
+        /// <summary>设置 TMP 浮点文字（可指定格式串）。</summary>
+        /// <param name="label">目标文本组件。</param>
+        /// <param name="value">要显示的浮点值。</param>
+        /// <param name="format">标准数值格式串。</param>
         public static void SetText(this TMP_Text label, float value, string format = "0.##")
             => label.SetText(value.ToString(format));
+
+        /// <summary>
+        /// 设置形如 <c>current/max</c> 的双整数比值文本（如人口 <c>24/52</c>），两个整数均未变时零堆分配。
+        /// </summary>
+        /// <param name="label">目标文本组件。</param>
+        /// <param name="current">分子数值。</param>
+        /// <param name="max">分母数值。</param>
+        public static void SetIntPair(this TMP_Text label, int current, int max)
+        {
+            if (label == null) return;
+            NumericTextCache cache = _numericCaches.GetOrCreateValue(label);
+            if (cache.Kind == NumericKindPair && cache.First == current && cache.Second == max &&
+                ReferenceEquals(label.text, cache.LastText))
+            {
+                return;
+            }
+
+            string formatted = string.Concat(FormatCachedInt(current), "/", FormatCachedInt(max));
+            cache.Kind = NumericKindPair;
+            cache.First = current;
+            cache.Second = max;
+            cache.LastText = formatted;
+            if (label.text != formatted)
+            {
+                label.text = formatted;
+            }
+        }
+
+        /// <summary>
+        /// 设置形如 <c>MM:SS</c> 的秒级时钟或倒计时文本（负值夹为 <c>00:00</c>），秒数未变时零堆分配。
+        /// </summary>
+        /// <param name="label">目标文本组件。</param>
+        /// <param name="totalSeconds">总秒数。</param>
+        public static void SetClockSeconds(this TMP_Text label, int totalSeconds)
+        {
+            if (label == null) return;
+            int clamped = totalSeconds < 0 ? 0 : totalSeconds;
+            NumericTextCache cache = _numericCaches.GetOrCreateValue(label);
+            if (cache.Kind == NumericKindClock && cache.First == clamped &&
+                ReferenceEquals(label.text, cache.LastText))
+            {
+                return;
+            }
+
+            int minutes = clamped / 60;
+            int seconds = clamped % 60;
+            string minPart = minutes < 10 ? string.Concat("0", FormatCachedInt(minutes)) : FormatCachedInt(minutes);
+            string secPart = seconds < 10 ? string.Concat("0", FormatCachedInt(seconds)) : FormatCachedInt(seconds);
+            string formatted = string.Concat(minPart, ":", secPart);
+            cache.Kind = NumericKindClock;
+            cache.First = clamped;
+            cache.Second = 0;
+            cache.LastText = formatted;
+            if (label.text != formatted)
+            {
+                label.text = formatted;
+            }
+        }
 
         // ── Slider ─────────────────────────────────────────────────────────
 
