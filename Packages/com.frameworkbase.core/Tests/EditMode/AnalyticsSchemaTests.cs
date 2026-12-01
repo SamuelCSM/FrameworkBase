@@ -121,6 +121,12 @@ namespace Framework.Tests
                 ("duration_ms", 88L), ("detail", ""))));
             Assert.IsEmpty(registry.Validate("analytics_dropped", Props(("count", 3))));
             Assert.IsEmpty(registry.Validate("server_error", Props(("code", 101), ("reaction", "Toast"))));
+            Assert.IsTrue(registry.IsRegistered("perf_window"));
+            Assert.IsEmpty(registry.Validate("perf_window", Props(
+                ("window", 1), ("duration_s", 60.0), ("frames", 3600),
+                ("avg_fps", 60.0), ("worst_ms", 18.4), ("jank", 0), ("severe_jank", 0),
+                ("managed_peak_mb", 64L), ("native_peak_mb", 128L), ("gc_count", 2),
+                ("scene", "Battle"), ("tier", "High"))));
         }
     }
 }
