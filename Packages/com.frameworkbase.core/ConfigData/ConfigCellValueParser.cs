@@ -72,9 +72,10 @@ namespace Framework.Data
             Type actualType = nullableType ?? targetType;
             string text = value?.Trim();
 
+            // 空文本与 SQL NULL（value 为 null）同义：导出器对非 string 列的空单元格写 NULL（ADR-015）。
             if (string.IsNullOrEmpty(text))
             {
-                return GetEmptyValue(targetType, actualType, nullableType != null);
+                return GetEmptyValue(targetType);
             }
 
             if (actualType == typeof(string))
@@ -118,20 +119,28 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 返回空单元格对应的默认值。
+        /// 空单元格（空文本或 SQL NULL）的唯一读取语义（ADR-015），强类型解析路径与 general 表共用：
+        /// string 读回 <c>""</c>；可空类型读回 null；数组/<see cref="List{T}"/> 读回空集合；
+        /// 其余值类型（数值、bool、枚举）读回 default；其余引用类型读回 null。
+        /// 直接映射路径由 SQLite-net 对 NULL 不赋值的行为得到同一结果，由单测锁住。
         /// </summary>
-        /// <param name="targetType">声明类型。</param>
-        /// <param name="actualType">去掉 Nullable 后的实际类型。</param>
-        /// <param name="isNullable">是否为 Nullable 类型。</param>
-        /// <returns>空值对应结果。</returns>
-        private static object GetEmptyValue(Type targetType, Type actualType, bool isNullable)
+        /// <param name="targetType">字段声明类型，可为 <see cref="Nullable{T}"/>。</param>
+        /// <returns>空单元格对应的值。</returns>
+        public static object GetEmptyValue(Type targetType)
         {
+            if (targetType == null)
+            {
+                throw new ArgumentNullException(nameof(targetType));
+            }
+
+            Type nullableType = Nullable.GetUnderlyingType(targetType);
+            Type actualType = nullableType ?? targetType;
             if (actualType == typeof(string))
             {
                 return string.Empty;
             }
 
-            if (isNullable)
+            if (nullableType != null)
             {
                 return null;
             }

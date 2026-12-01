@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -593,7 +592,7 @@ namespace Editor.ExcelTool
             {
                 var fieldName = sheetData.FieldNames[i];
                 var typeName = i < sheetData.TypeDefinitions.Count ? sheetData.TypeDefinitions[i] : "string";
-                var sqlType = ConvertToSQLiteType(typeName);
+                var sqlType = ConfigSqliteCellEncoding.GetSqlColumnType(typeName);
 
                 sb.Append($"{QuoteSqlIdentifier(fieldName)} {sqlType}");
 
@@ -675,7 +674,15 @@ namespace Editor.ExcelTool
                         var fieldName = sheetData.FieldNames[i];
                         var typeName = i < sheetData.TypeDefinitions.Count ? sheetData.TypeDefinitions[i] : "string";
                         var value = row.ContainsKey(fieldName) ? row[fieldName] : null;
-                        values[i] = ConvertToSQLiteValue(value, typeName);
+                        values[i] = ConfigSqliteCellEncoding.EncodeCell(value, typeName);
+
+                        // NULL 写进 INTEGER PRIMARY KEY 会被 SQLite 当成"自动分配 rowid"而静默成功；
+                        // 关闭校验导出时也必须挡住空主键（ADR-015）。
+                        if (i == 0 && values[i] == null && sheetData.SheetKind == ExcelReader.ExcelSheetKind.Table)
+                        {
+                            throw new InvalidOperationException(
+                                $"表 {sheetData.SheetName} 第 {result.RowCount + 4} 行: 主键 '{fieldName}' 为空");
+                        }
                     }
 
                     connection.Execute(insertSql, values);
@@ -720,7 +727,7 @@ namespace Editor.ExcelTool
                         insertSql,
                         row.Key,
                         row.ValueType,
-                        ConvertToString(row.Value),
+                        ConfigSqliteCellEncoding.EncodeGeneralValue(row.Value, row.ValueType),
                         row.Comment ?? string.Empty);
                     result.RowCount++;
                 }
@@ -732,107 +739,6 @@ namespace Editor.ExcelTool
                 connection.Rollback();
                 throw new Exception($"插入 general 数据失败: {ex.Message}", ex);
             }
-        }
-
-        /// <summary>
-        /// 转换为 SQLite 类型
-        /// </summary>
-        private string ConvertToSQLiteType(string typeName)
-        {
-            switch (typeName.ToLower())
-            {
-                case "int":
-                case "long":
-                case "short":
-                case "byte":
-                case "bool":
-                    return "INTEGER";
-
-                case "float":
-                case "double":
-                case "decimal":
-                    return "REAL";
-
-                default:
-                    return "TEXT";
-            }
-        }
-
-        /// <summary>
-        /// 按字段类型转换写入 SQLite 的参数值，避免 general 数值列被统一写成文本。
-        /// </summary>
-        private object ConvertToSQLiteValue(object value, string typeName)
-        {
-            if (value == null || value == DBNull.Value)
-            {
-                return string.Empty;
-            }
-
-            string text = value.ToString();
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                return string.Empty;
-            }
-
-            switch ((typeName ?? "string").Trim().ToLowerInvariant())
-            {
-                case "int":
-                case "short":
-                case "byte":
-                    return Convert.ToInt32(value, CultureInfo.InvariantCulture);
-
-                case "long":
-                    return Convert.ToInt64(value, CultureInfo.InvariantCulture);
-
-                case "bool":
-                    return ParseBoolForSQLite(value) ? 1 : 0;
-
-                case "float":
-                case "double":
-                case "decimal":
-                    return Convert.ToDouble(value, CultureInfo.InvariantCulture);
-
-                default:
-                    return ConvertToString(value);
-            }
-        }
-
-        /// <summary>
-        /// 将 Excel 常见布尔值写成 SQLite 整型 1/0。
-        /// </summary>
-        private bool ParseBoolForSQLite(object value)
-        {
-            if (value is bool boolValue)
-            {
-                return boolValue;
-            }
-
-            string text = value.ToString().Trim().ToLowerInvariant();
-            return text == "true" || text == "1" || text == "yes" || text == "y" || text == "是";
-        }
-
-        /// <summary>
-        /// 转换为字符串
-        /// </summary>
-        private string ConvertToString(object value)
-        {
-            if (value == null || value == DBNull.Value)
-            {
-                return string.Empty;
-            }
-
-            // 数组类型转换为逗号分隔的字符串
-            if (value is Array array)
-            {
-                var items = new List<string>();
-                foreach (var item in array)
-                {
-                    items.Add(item?.ToString() ?? string.Empty);
-                }
-                return string.Join(",", items);
-            }
-
-            return value.ToString();
         }
     }
 }

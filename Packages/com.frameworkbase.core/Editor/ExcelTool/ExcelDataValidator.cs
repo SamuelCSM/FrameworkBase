@@ -132,8 +132,8 @@ namespace Editor.ExcelTool
                 var row = sheetData.DataRows[i];
                 var keyValue = row.ContainsKey(primaryKeyField) ? row[primaryKeyField]?.ToString() : null;
 
-                // 检查主键是否为空
-                if (string.IsNullOrEmpty(keyValue))
+                // 纯空白也算空：导出器把它写成 NULL，而 NULL 进 INTEGER PRIMARY KEY 会被自动分配 rowid（ADR-015）
+                if (string.IsNullOrWhiteSpace(keyValue))
                 {
                     result.IsValid = false;
                     result.Errors.Add($"第 {i + 4} 行: 主键 '{primaryKeyField}' 为空");
