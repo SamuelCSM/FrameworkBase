@@ -272,21 +272,38 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 获取配置表稳定排序表达式，保证逐列查询可以按同一顺序拼回配置行。
+        /// 获取配置表的读取排序表达式，两条读取路径共用（见 ADR-015）：有 <see cref="PrimaryKeyAttribute"/>
+        /// 按主键，否则按 rowid。导出器整表重建并按 Excel 行顺序插入，故无主键表的 rowid 序即 Excel 行序；
+        /// 强类型解析路径逐列查询后也依赖同一顺序把各列拼回同一行。
         /// </summary>
         /// <param name="rowType">配置行类型。</param>
-        /// <returns>ORDER BY 表达式。</returns>
+        /// <returns>ORDER BY 表达式（不含 ORDER BY 关键字）。</returns>
         private static string GetConfigTableOrderExpression(Type rowType)
         {
-            PropertyInfo primaryKey = GetConfigMappedProperties(rowType)
+            List<PropertyInfo> properties = GetConfigMappedProperties(rowType);
+            PropertyInfo primaryKey = properties
                 .FirstOrDefault(property => property.GetCustomAttribute<PrimaryKeyAttribute>() != null);
             if (primaryKey != null)
             {
                 return QuoteSqlIdentifier(GetConfigColumnName(primaryKey));
             }
 
-            return "rowid";
+            // 表里有同名列时 rowid 指向该列而非行号，依次换用 SQLite 的另外两个别名。
+            var columnNames = new HashSet<string>(properties.Select(GetConfigColumnName), StringComparer.OrdinalIgnoreCase);
+            foreach (string alias in RowIdAliases)
+            {
+                if (!columnNames.Contains(alias))
+                {
+                    return alias;
+                }
+            }
+
+            throw new InvalidOperationException(
+                $"配置类型 {rowType.FullName} 同时声明了 rowid/_rowid_/oid 三列，无法按行号排序。");
         }
+
+        /// <summary>SQLite 行号的三个内建别名，按优先顺序排列。</summary>
+        private static readonly string[] RowIdAliases = { "rowid", "_rowid_", "oid" };
 
         /// <summary>
         /// 构建配置表 SELECT 语句；枚举字段支持从文本枚举名转换为底层数值。
@@ -317,7 +334,8 @@ namespace Framework.Data
                 throw new InvalidOperationException($"配置类型 {rowType.FullName} 没有可映射字段。");
             }
 
-            return $"SELECT {string.Join(", ", selectColumns)} FROM {QuoteSqlIdentifier(tableName)}";
+            return $"SELECT {string.Join(", ", selectColumns)} FROM {QuoteSqlIdentifier(tableName)} " +
+                   $"ORDER BY {GetConfigTableOrderExpression(rowType)}";
         }
 
         /// <summary>
