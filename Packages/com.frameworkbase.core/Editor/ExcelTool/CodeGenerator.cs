@@ -385,20 +385,35 @@ namespace Editor.ExcelTool
         }
 
         /// <summary>
-        /// 写入生成数据类所需的 using 引用。
+        /// 生成数据类的 using 集合（按输出顺序）。导出期枚举校验据此模拟 C# 名字查找，
+        /// 把类型行里的简单类型名解析到与生成代码相同的类型（ADR-015）。
+        /// 配置类型允许直接声明框架枚举/自定义值类型；Foundation 是热更侧的标准依赖。
+        /// </summary>
+        public static readonly IReadOnlyList<string> DataClassUsings = new[]
+        {
+            "System",
+            "System.Collections.Generic",
+            "SQLite",
+            "Framework",
+            "Framework.Data",
+            "Framework.Foundation",
+        };
+
+        /// <summary>
+        /// 写入生成数据类所需的 using 引用；关闭 SQLite 特性时省略 SQLite。
         /// </summary>
         private void GenerateDataUsings(StringBuilder sb)
         {
-            sb.AppendLine("using System;");
-            sb.AppendLine("using System.Collections.Generic;");
-            if (_config.UseSQLiteAttributes)
+            foreach (string import in DataClassUsings)
             {
-                sb.AppendLine("using SQLite;");
+                if (import == "SQLite" && !_config.UseSQLiteAttributes)
+                {
+                    continue;
+                }
+
+                sb.AppendLine($"using {import};");
             }
-            sb.AppendLine("using Framework;");
-            sb.AppendLine("using Framework.Data;");
-            // 配置类型允许直接声明框架枚举/自定义值类型；Foundation 是热更侧的标准依赖。
-            sb.AppendLine("using Framework.Foundation;");
+
             sb.AppendLine();
         }
 

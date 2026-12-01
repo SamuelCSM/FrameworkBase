@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Framework;
+using Framework.Data;
 using UnityEngine;
 
 namespace Editor.ExcelTool
@@ -32,6 +34,26 @@ namespace Editor.ExcelTool
             public List<string> Warnings { get; set; } = new List<string>();
         }
 
+        /// <summary>导出期把类型名解析为枚举类型的解析器。</summary>
+        private readonly ConfigEnumTypeResolver _enumResolver;
+
+        /// <summary>
+        /// 使用默认生成命名空间（与 <see cref="CodeGenerator.GeneratorConfig.Namespace"/> 一致）的枚举解析规则创建校验器。
+        /// </summary>
+        public ExcelDataValidator()
+            : this(new ConfigEnumTypeResolver())
+        {
+        }
+
+        /// <summary>
+        /// 使用指定枚举解析器创建校验器；生成命名空间非默认的项目或测试传入自定义解析器。
+        /// </summary>
+        /// <param name="enumResolver">枚举类型解析器。</param>
+        public ExcelDataValidator(ConfigEnumTypeResolver enumResolver)
+        {
+            _enumResolver = enumResolver ?? throw new ArgumentNullException(nameof(enumResolver));
+        }
+
         /// <summary>
         /// 校验 Excel 表数据
         /// </summary>
@@ -60,6 +82,9 @@ namespace Editor.ExcelTool
 
             // 4. 校验空值
             ValidateNullValues(sheetData, result);
+
+            // 5. 枚举值按运行期同一口径逐格校验，非法即报错（ADR-015：绝不静默变成 0）
+            ValidateEnumValues(sheetData, result);
 
             return result;
         }
@@ -349,6 +374,96 @@ namespace Editor.ExcelTool
                     {
                         result.Warnings.Add($"第 {rowIndex + 4} 行: 以下字段为空: {string.Join(", ", nonPrimaryKeyEmpty)}");
                     }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 枚举列逐格校验：类型名解析为枚举后，用运行期同一解析口径 <see cref="ConfigEnumParser"/> 校验每个非空值
+        /// （集合列按运行期同一规则拆分后逐元素校验）；非可空标量枚举留空而枚举没有值为 0 的成员时报错，
+        /// 因为空单元格读回 default，会得到一个未定义的枚举值。general 表按每个键的 ValueType 校验。
+        /// </summary>
+        private void ValidateEnumValues(ExcelReader.ExcelSheetData sheetData, ValidationResult result)
+        {
+            if (sheetData.SheetKind == ExcelReader.ExcelSheetKind.General)
+            {
+                foreach (ExcelReader.GeneralConfigRow row in sheetData.GeneralRows)
+                {
+                    int fieldIndex = sheetData.FieldNames.IndexOf(row.Key);
+                    string location = $"表 {sheetData.SheetName} 第 {GetExcelRowNumber(sheetData, 0, fieldIndex)} 行, 键 '{row.Key}'";
+                    ValidateEnumCell(row.ValueType, row.Value, location, isGeneral: true, result);
+                }
+
+                return;
+            }
+
+            for (int colIndex = 0; colIndex < sheetData.FieldNames.Count && colIndex < sheetData.TypeDefinitions.Count; colIndex++)
+            {
+                string fieldName = sheetData.FieldNames[colIndex];
+                string typeName = sheetData.TypeDefinitions[colIndex];
+                if (!_enumResolver.TryResolveColumn(typeName, out _, out _, out string resolveError))
+                {
+                    if (resolveError != null)
+                    {
+                        result.IsValid = false;
+                        result.Errors.Add($"表 {sheetData.SheetName} 列 '{fieldName}': {resolveError}");
+                    }
+
+                    continue;
+                }
+
+                for (int rowIndex = 0; rowIndex < sheetData.DataRows.Count; rowIndex++)
+                {
+                    Dictionary<string, object> row = sheetData.DataRows[rowIndex];
+                    object value = row.TryGetValue(fieldName, out object cell) ? cell : null;
+                    string location = $"表 {sheetData.SheetName} 第 {GetExcelRowNumber(sheetData, rowIndex, colIndex)} 行, 列 '{fieldName}'";
+                    ValidateEnumCell(typeName, value, location, isGeneral: false, result);
+                }
+            }
+        }
+
+        /// <summary>校验单个枚举单元格；类型名不是枚举时直接返回。</summary>
+        /// <param name="typeName">列类型或 general 的 ValueType。</param>
+        /// <param name="value">原始单元格值。</param>
+        /// <param name="location">错误信息里的表/行/列定位。</param>
+        /// <param name="isGeneral">general 表的集合拆分规则与普通表不同，需按各自运行期解析器拆分。</param>
+        /// <param name="result">校验结果。</param>
+        private void ValidateEnumCell(string typeName, object value, string location, bool isGeneral, ValidationResult result)
+        {
+            if (!_enumResolver.TryResolveColumn(typeName, out Type enumType, out ConfigEnumColumnShape shape, out string resolveError))
+            {
+                if (resolveError != null)
+                {
+                    result.IsValid = false;
+                    result.Errors.Add($"{location}: {resolveError}");
+                }
+
+                return;
+            }
+
+            if (ConfigSqliteCellEncoding.IsEmptyCell(value))
+            {
+                if (shape == ConfigEnumColumnShape.Scalar && !Enum.IsDefined(enumType, Enum.ToObject(enumType, 0)))
+                {
+                    result.IsValid = false;
+                    result.Errors.Add(
+                        $"{location}: 非可空枚举 {enumType.Name} 不能留空（空单元格读回 0，但该枚举没有值为 0 的成员）；" +
+                        $"可选值：{ConfigEnumParser.DescribeAllowedValues(enumType)}");
+                }
+
+                return;
+            }
+
+            string text = value.ToString();
+            string[] items = shape == ConfigEnumColumnShape.Collection
+                ? (isGeneral ? GeneralConfigValueParser.SplitCollection(text) : ConfigCellValueParser.SplitCollection(text, enumType))
+                : new[] { text };
+            foreach (string item in items)
+            {
+                if (!ConfigEnumParser.TryParse(item, enumType, out _, out string enumError))
+                {
+                    result.IsValid = false;
+                    result.Errors.Add($"{location}: {enumError}");
                 }
             }
         }

@@ -91,7 +91,7 @@ namespace Framework.Data
 
             if (actualType.IsEnum)
             {
-                return ParseEnum(text, actualType);
+                return ConfigEnumParser.Parse(text, actualType);
             }
 
             if (actualType.IsArray)
@@ -206,22 +206,6 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 解析枚举文本，兼容枚举名和枚举底层数值。
-        /// </summary>
-        /// <param name="text">配置文本。</param>
-        /// <param name="enumType">枚举类型。</param>
-        /// <returns>枚举值。</returns>
-        private static object ParseEnum(string text, Type enumType)
-        {
-            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long numericValue))
-            {
-                return Enum.ToObject(enumType, numericValue);
-            }
-
-            return Enum.Parse(enumType, text, ignoreCase: true);
-        }
-
-        /// <summary>
         /// 解析数组配置文本。
         /// </summary>
         /// <param name="text">配置文本。</param>
@@ -260,12 +244,13 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 按配置集合约定拆分文本。
+        /// 按配置集合约定拆分文本：去掉可选的方括号；文本含分号或元素是值对象时只按分号拆，
+        /// 否则按逗号或分号拆，丢弃空段。导出期校验复用本方法，保证与运行期拆分一致。
         /// </summary>
         /// <param name="text">配置文本。</param>
         /// <param name="elementType">集合元素类型。</param>
         /// <returns>拆分后的元素文本。</returns>
-        private static string[] SplitCollection(string text, Type elementType)
+        public static string[] SplitCollection(string text, Type elementType)
         {
             if (string.IsNullOrWhiteSpace(text))
             {

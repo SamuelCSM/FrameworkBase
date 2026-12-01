@@ -46,9 +46,11 @@ namespace Framework.Tests
         }
 
         [Test]
-        public void 枚举忽略大小写解析()
+        public void 枚举按统一口径解析_区分大小写()
         {
-            Assert.AreEqual(Fruit.Banana, GeneralConfigValueParser.Parse("banana", typeof(Fruit)));
+            // 与普通表同一口径（ADR-015，ConfigEnumParser）：成员名区分大小写，非法即抛出
+            Assert.AreEqual(Fruit.Banana, GeneralConfigValueParser.Parse("Banana", typeof(Fruit)));
+            Assert.Throws<System.FormatException>(() => GeneralConfigValueParser.Parse("banana", typeof(Fruit)));
         }
 
         [Test]

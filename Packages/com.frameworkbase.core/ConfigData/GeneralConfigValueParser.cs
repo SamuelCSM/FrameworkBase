@@ -51,7 +51,7 @@ namespace Framework
 
             if (actualType.IsEnum)
             {
-                return Enum.Parse(actualType, value, ignoreCase: true);
+                return ConfigEnumParser.Parse(value, actualType);
             }
 
             if (actualType.IsArray)
