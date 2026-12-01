@@ -560,7 +560,7 @@ namespace Editor.ExcelTool
         /// </summary>
         private string SanitizeClassName(string name)
         {
-            return ToPascalIdentifier(name, "Config");
+            return ToClassName(name);
         }
 
         /// <summary>
@@ -568,13 +568,33 @@ namespace Editor.ExcelTool
         /// </summary>
         private string SanitizePropertyName(string name)
         {
-            return ToPascalIdentifier(name, "Value");
+            return ToPropertyName(name);
+        }
+
+        /// <summary>
+        /// 工作表名 → 生成数据类名的唯一规则。契约投影（ADR-016）引用生成类时调用，保证与生成代码同名。
+        /// </summary>
+        /// <param name="sheetName">工作表名，如 battle_unit_ref。</param>
+        /// <returns>PascalCase 类名，如 BattleUnitRef；无法转换时为 Config。</returns>
+        public static string ToClassName(string sheetName)
+        {
+            return ToPascalIdentifier(sheetName, "Config");
+        }
+
+        /// <summary>
+        /// 字段名 → 生成属性名的唯一规则。契约投影（ADR-016）引用生成属性时调用。
+        /// </summary>
+        /// <param name="fieldName">Excel 字段名。</param>
+        /// <returns>PascalCase 属性名；无法转换时为 Value。</returns>
+        public static string ToPropertyName(string fieldName)
+        {
+            return ToPascalIdentifier(fieldName, "Value");
         }
 
         /// <summary>
         /// 将任意文本规范化为 PascalCase C# 标识符，失败时使用兜底名称。
         /// </summary>
-        private string ToPascalIdentifier(string name, string fallback)
+        private static string ToPascalIdentifier(string name, string fallback)
         {
             if (string.IsNullOrWhiteSpace(name))
             {
