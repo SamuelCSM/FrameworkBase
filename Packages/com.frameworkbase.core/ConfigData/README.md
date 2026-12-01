@@ -160,6 +160,37 @@ public class ItemConfig
 }
 ```
 
+## 配表读取语义契约（ADR-015）
+
+`ConfigBase` / `ConfigListBase` 经 `SQLiteHelper.QueryConfigTable<T>` 读表，内部有两条路径：行类型含
+数组/列表/值对象/枚举列时逐列取文本再强类型解析，否则交给 SQLite-net 整行映射。两条路径与 general 表
+保证下列结果一致，由 `Tests/EditMode/ConfigReadSemanticsTests`、`ConfigEnumSemanticsTests` 锁住。
+
+**行序**：有 `[PrimaryKey]` 按主键序读出；无主键（List 表）按 rowid，即 Excel 行序。
+`ConfigBase.GetAll()` 返回字典值序，不属于契约，需要稳定顺序时自行按主键排序。
+
+**空单元格**：
+
+| 列类型 | 库中存储 | 读回 |
+|---|---|---|
+| `string` | `''` | `""`（不是 null） |
+| 可空类型 `T?` | `NULL` | `null` |
+| 数值 / `bool` / 枚举 | `NULL` | `default(T)`：0 / false / 值为 0 的成员 |
+| 数组 / `List<T>` | `NULL` | 空数组 / 空列表 |
+| 其他引用类型（值对象） | `NULL` | `null` |
+
+规则由 `ConfigCellValueParser.GetEmptyValue` 唯一实现。直接写 SQL 读库的代码须自行处理 `NULL`。
+
+**枚举**：成员名区分大小写；整数须为已定义值；`[Flags]` 用 `|` 组合；其余一律抛 `FormatException`，
+不会静默读成 0。实现为 `ConfigEnumParser`。
+
+**数组**：英文逗号或分号分隔，可选方括号；文本含分号或元素为值对象时只按分号拆。
+
+**服务端 TSV 的差异**：`ServerTsvExporter` 没有 NULL 表示，空单元格对所有类型都是空字段；bool 写
+`true`/`false`，数值按不变文化格式化，其余（含可空、数组、枚举）原文写出。服务端生成类
+（`CodeGenerator.GenerateServerDataClass`）把可空/数组/枚举/自定义类型列一律映射为 `string`。
+服务端加载时按列声明类型套用上表即与客户端一致：空 `string` 为 `""`，可空为 null，其余为默认值。
+
 ## 文档
 
 - 📄 [快速开始指南](./快速开始指南.md) - 5分钟快速配置

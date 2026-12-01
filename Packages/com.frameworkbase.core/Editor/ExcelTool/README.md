@@ -48,9 +48,19 @@ public enum ItemType
 }
 ```
 
-Excel中可以填写：
-- 名称：`Weapon`
-- 数值：`1`
+Excel中可以填写（口径由 `ConfigEnumParser` 唯一实现，导表期与运行期一致，见 ADR-015）：
+- 名称：`Weapon`（**区分大小写**，`weapon` 导表即报错）
+- 数值：`1`（必须是已定义成员的值，`7` 导表即报错）
+- `[Flags]` 枚举的组合：`Read|Write`（只能用 `|`，逗号留给数组分隔）
+
+非法值在导表期由 `ExcelDataValidator` 报错，信息含表/行/列与全部可选值；非可空枚举列留空读回
+值为 0 的成员，枚举没有 0 值成员时留空同样报错。类型行写简单名时按生成代码的命名空间可见性解析
+（`HotUpdate.Config.Data` 及父级、全局、`CodeGenerator.DataClassUsings`），重名歧义时写全名。
+
+### 空单元格
+
+只有 `string` 列的空单元格存空文本，其余列存 SQL `NULL`，读回语义见 [ConfigData/README.md](../../ConfigData/README.md#配表读取语义契约adr-015)。
+Keyed 表首列（主键）不能为空，纯空白也算空。
 
 ### 数组类型
 
