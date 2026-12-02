@@ -364,6 +364,11 @@ namespace Framework.Core
         /// 适合由热更侧初始化依赖 ConfigData 的业务基础服务。实现异常会阻止本次业务会话进入。
         /// </summary>
         public static Action OnBeforeBusinessEntry { get; set; }
+        /// <summary>
+        /// 内容发行确认前的同步只读业务校验。整包与热更模式均在 BeginCommit 之前调用；
+        /// 抛异常会中止启动并回滚未确认内容，禁止在此登录或产生不可回滚副作用。
+        /// </summary>
+        public static Action OnBeforeContentCommit { get; set; }
 
         /// <summary>
         /// 编排 Catalog 冻结钩子（ADR-008）。L3 在此用配置构建并 Initialize 全局 Rule/Trigger/Action 目录；
