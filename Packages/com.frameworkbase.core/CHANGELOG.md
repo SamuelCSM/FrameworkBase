@@ -5,7 +5,26 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **TMP 动态多图集字体翻页空引用**：TMP 3.0.7 的 `TMP_FontAsset.m_AtlasTexture` 不参与序列化、只在读 `atlasTexture`
+  属性时惰性赋值，而开第二页图集（`SetupNewAtlasTexture`）直接读该字段——编辑器里一旦动态补字写满第一页即抛
+  NullReferenceException，并把半截状态写回入库字体资产（编辑器 Play 验收因此带 Error）。新增
+  `Framework.UI.TmpDynamicFontPrimer`：场景加载前沿 TMP 默认字体及回退链（递归去重）预热所有动态多图集字体；
+  `DevCjkFontFallback` 挂入开发期字体时同步预热。
+- **CJK 回退字体生成参数与 GUID**：`CjkFallbackFontBuilder` 采样字号 90 → 48、内边距 9 → 5（单页从约 80 字提到约 290 字），
+  开启"构建时清空动态数据"；重建时保留既有 `.meta` GUID（原先删了重建会换 GUID，TMP Settings 全局回退静默断开）。
+  入库 `SourceHanSansSC SDF.asset` 已按新参数重建，不再夹带开发期动态补进的字形（2.1MB → 6KB）。
+  壳工程测试新增 2 例（临时副本上跨页补字不抛异常、入库资产参数）。
+
 ### 新增
+
+- **确定性模拟原语 `Framework.Determinism`（ADR-014，零依赖叶子程序集，`noEngineReferences`）**：
+  Q47.16 定点数 `Fix64`（整数四则/取整/逐位开方）、`FixVector2`（长度/归一化/`MoveTowards`）、
+  PCG32 `DeterministicRandom`（与官方序列逐位一致，状态可导出恢复）、FNV-1a `StateHasher`（不同步检测）、
+  `TickCommandQueue<T>`（同帧按发出方+到达序稳定排序、迟到拒收、跳帧丢弃）、`FixedStepAccumulator`
+  （真实耗时折算逻辑帧数，带追帧上限与插值系数）。asmdef 门禁新增 R7：该程序集必须零引用且无引擎引用，
+  保证战斗逻辑可原样编进服务端。EditMode 20 例，黄金值经独立实现交叉复算。
 
 - **前后台切换进入模块与业务契约（ADR-013）**：新增可选模块接口 `IFrameworkModuleAppLifecycle`
   （`FrameworkModuleBase` 默认空实现）与 `FrameworkModuleHost.BroadcastApplicationPause`；

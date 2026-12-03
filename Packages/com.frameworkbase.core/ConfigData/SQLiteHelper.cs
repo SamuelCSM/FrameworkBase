@@ -114,11 +114,13 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 查询整张配置表，并在 SQL 层把文本枚举名转换为枚举底层数值。
+        /// 查询整张配置表。行类型含数组/列表/值对象/枚举列时走强类型解析路径，否则走 SQLite-net 直接映射；
+        /// 两条路径的行序、空单元格与枚举口径一致（ADR-015）。
         /// </summary>
         /// <typeparam name="T">配置行类型。</typeparam>
         /// <param name="tableName">SQLite 表名。</param>
-        /// <returns>配置行列表。</returns>
+        /// <returns>配置行列表：有主键按主键序，否则按 Excel 行序。</returns>
+        /// <exception cref="FormatException">强类型解析失败（如非法枚举名），消息含表/列/行。</exception>
         public List<T> QueryConfigTable<T>(string tableName) where T : new()
         {
             if (string.IsNullOrWhiteSpace(tableName))
@@ -192,7 +194,7 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 判断配置行是否包含需要运行时解析的复杂字段。
+        /// 判断配置行是否必须走强类型解析路径：含需要文本解析器的复杂字段，或含枚举字段。
         /// </summary>
         /// <param name="rowType">配置行类型。</param>
         /// <returns>需要手动映射时返回 true。</returns>
@@ -201,6 +203,13 @@ namespace Framework.Data
             foreach (PropertyInfo property in GetConfigMappedProperties(rowType))
             {
                 if (ConfigCellValueParser.RequiresParser(property.PropertyType, property))
+                {
+                    return true;
+                }
+
+                // 枚举交给 ConfigEnumParser 统一口径（ADR-015）；SQLite-net 直接映射会把未知名字按整数读成 0。
+                Type actualType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+                if (actualType.IsEnum)
                 {
                     return true;
                 }
@@ -272,24 +281,42 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 获取配置表稳定排序表达式，保证逐列查询可以按同一顺序拼回配置行。
+        /// 获取配置表的读取排序表达式，两条读取路径共用（见 ADR-015）：有 <see cref="PrimaryKeyAttribute"/>
+        /// 按主键，否则按 rowid。导出器整表重建并按 Excel 行顺序插入，故无主键表的 rowid 序即 Excel 行序；
+        /// 强类型解析路径逐列查询后也依赖同一顺序把各列拼回同一行。
         /// </summary>
         /// <param name="rowType">配置行类型。</param>
-        /// <returns>ORDER BY 表达式。</returns>
+        /// <returns>ORDER BY 表达式（不含 ORDER BY 关键字）。</returns>
         private static string GetConfigTableOrderExpression(Type rowType)
         {
-            PropertyInfo primaryKey = GetConfigMappedProperties(rowType)
+            List<PropertyInfo> properties = GetConfigMappedProperties(rowType);
+            PropertyInfo primaryKey = properties
                 .FirstOrDefault(property => property.GetCustomAttribute<PrimaryKeyAttribute>() != null);
             if (primaryKey != null)
             {
                 return QuoteSqlIdentifier(GetConfigColumnName(primaryKey));
             }
 
-            return "rowid";
+            // 表里有同名列时 rowid 指向该列而非行号，依次换用 SQLite 的另外两个别名。
+            var columnNames = new HashSet<string>(properties.Select(GetConfigColumnName), StringComparer.OrdinalIgnoreCase);
+            foreach (string alias in RowIdAliases)
+            {
+                if (!columnNames.Contains(alias))
+                {
+                    return alias;
+                }
+            }
+
+            throw new InvalidOperationException(
+                $"配置类型 {rowType.FullName} 同时声明了 rowid/_rowid_/oid 三列，无法按行号排序。");
         }
 
+        /// <summary>SQLite 行号的三个内建别名，按优先顺序排列。</summary>
+        private static readonly string[] RowIdAliases = { "rowid", "_rowid_", "oid" };
+
         /// <summary>
-        /// 构建配置表 SELECT 语句；枚举字段支持从文本枚举名转换为底层数值。
+        /// 构建直接映射路径的 SELECT 语句。只服务于纯标量/字符串行类型——含枚举的行类型已被
+        /// <see cref="RequiresManualConfigMapping"/> 分流到强类型解析路径。
         /// </summary>
         /// <param name="rowType">配置行类型。</param>
         /// <param name="tableName">SQLite 表名。</param>
@@ -300,16 +327,7 @@ namespace Framework.Data
             foreach (PropertyInfo property in GetConfigMappedProperties(rowType))
             {
                 string columnName = GetConfigColumnName(property);
-                Type actualType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
-
-                if (actualType.IsEnum)
-                {
-                    selectColumns.Add(BuildEnumSelectExpression(actualType, columnName));
-                }
-                else
-                {
-                    selectColumns.Add($"{QuoteSqlIdentifier(columnName)} AS {QuoteSqlIdentifier(columnName)}");
-                }
+                selectColumns.Add($"{QuoteSqlIdentifier(columnName)} AS {QuoteSqlIdentifier(columnName)}");
             }
 
             if (selectColumns.Count == 0)
@@ -317,27 +335,8 @@ namespace Framework.Data
                 throw new InvalidOperationException($"配置类型 {rowType.FullName} 没有可映射字段。");
             }
 
-            return $"SELECT {string.Join(", ", selectColumns)} FROM {QuoteSqlIdentifier(tableName)}";
-        }
-
-        /// <summary>
-        /// 构建单个枚举字段的 SELECT 表达式，兼容 DB 中保存枚举名或枚举底层数值。
-        /// </summary>
-        /// <param name="enumType">枚举类型。</param>
-        /// <param name="columnName">字段列名。</param>
-        /// <returns>带别名的 SQL 表达式。</returns>
-        private static string BuildEnumSelectExpression(Type enumType, string columnName)
-        {
-            string quotedColumn = QuoteSqlIdentifier(columnName);
-            var clauses = new List<string>();
-            foreach (object value in Enum.GetValues(enumType))
-            {
-                string name = Enum.GetName(enumType, value);
-                long numericValue = Convert.ToInt64(value);
-                clauses.Add($"WHEN {QuoteSqlLiteral(name)} THEN {numericValue}");
-            }
-
-            return $"CASE {quotedColumn} {string.Join(" ", clauses)} ELSE {quotedColumn} END AS {quotedColumn}";
+            return $"SELECT {string.Join(", ", selectColumns)} FROM {QuoteSqlIdentifier(tableName)} " +
+                   $"ORDER BY {GetConfigTableOrderExpression(rowType)}";
         }
 
         /// <summary>
@@ -353,16 +352,6 @@ namespace Framework.Data
             }
 
             return $"[{name.Replace("]", "]]", StringComparison.Ordinal)}]";
-        }
-
-        /// <summary>
-        /// 转义 SQLite 字符串字面量。
-        /// </summary>
-        /// <param name="value">原始文本。</param>
-        /// <returns>转义后的字符串字面量。</returns>
-        private static string QuoteSqlLiteral(string value)
-        {
-            return $"'{(value ?? string.Empty).Replace("'", "''", StringComparison.Ordinal)}'";
         }
 
         /// <summary>

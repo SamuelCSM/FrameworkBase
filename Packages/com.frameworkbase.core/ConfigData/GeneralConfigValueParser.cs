@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using Framework.Data;
 
 namespace Framework
 {
@@ -19,21 +20,22 @@ namespace Framework
         /// <summary>
         /// 将 general 表的 Value 文本转换为目标属性所需的运行时类型。
         /// <para>
-        /// 支持：可空类型解包、空值→默认值/ null、string 原样、多写法 bool（true/1/yes/y/是）、枚举（忽略大小写）、
+        /// 支持：可空类型解包、空值语义、string 原样、多写法 bool（true/1/yes/y/是）、枚举、
         /// 数组与 <see cref="List{T}"/>（递归解析元素）、含静态 <c>Parse(string)</c> 的类型，最后回退
         /// <see cref="Convert.ChangeType(object, Type, IFormatProvider)"/>（不变文化）。
         /// </para>
         /// </summary>
-        /// <param name="value">general 表中的原始文本值，可为 null/空白。</param>
+        /// <param name="value">general 表中的原始文本值，可为 null（SQL NULL）或空白。</param>
         /// <param name="targetType">目标属性类型（可为 <see cref="Nullable{T}"/>）。</param>
-        /// <returns>转换后的运行时值；空白值对值类型返回其默认实例、对引用类型返回 null。</returns>
+        /// <returns>转换后的运行时值；空白值按 <see cref="ConfigCellValueParser.GetEmptyValue"/> 的统一语义返回。</returns>
         public static object Parse(string value, Type targetType)
         {
             Type actualType = Nullable.GetUnderlyingType(targetType) ?? targetType;
 
+            // 与普通表共用同一张空值语义表（ADR-015），general 表不再有自己的一套。
             if (string.IsNullOrWhiteSpace(value))
             {
-                return actualType.IsValueType ? Activator.CreateInstance(actualType) : null;
+                return ConfigCellValueParser.GetEmptyValue(targetType);
             }
 
             if (actualType == typeof(string))
@@ -49,7 +51,7 @@ namespace Framework
 
             if (actualType.IsEnum)
             {
-                return Enum.Parse(actualType, value, ignoreCase: true);
+                return ConfigEnumParser.Parse(value, actualType);
             }
 
             if (actualType.IsArray)

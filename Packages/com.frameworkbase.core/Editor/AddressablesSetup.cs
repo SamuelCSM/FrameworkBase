@@ -44,12 +44,29 @@ namespace Framework.Editor
             return slash >= 0 ? rel.Substring(0, slash) : null;
         }
 
-        /// <summary>获取或自动创建远端分组（目录名即分组名，无需预先声明）。</summary>
+        /// <summary>获取或自动创建远端分组（目录名即分组名，若分组已存在但路径仍为默认 Local 则自动修正为 Remote）。</summary>
         internal static AddressableAssetGroup GetOrCreateRemoteGroup(
             AddressableAssetSettings settings, string groupName)
         {
             var group = settings.FindGroup(groupName);
-            if (group != null) return group;
+            if (group != null)
+            {
+                var existingSchema = group.GetSchema<BundledAssetGroupSchema>();
+                if (existingSchema != null)
+                {
+                    string curBuild = existingSchema.BuildPath.GetName(settings);
+                    string curLoad = existingSchema.LoadPath.GetName(settings);
+                    if (curBuild != AddressableAssetSettings.kRemoteBuildPath ||
+                        curLoad != AddressableAssetSettings.kRemoteLoadPath)
+                    {
+                        existingSchema.BuildPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteBuildPath);
+                        existingSchema.LoadPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteLoadPath);
+                        EditorUtility.SetDirty(existingSchema);
+                        Debug.Log($"[Addressables] 修正远端分组 [{groupName}] 构建/加载路径为 Remote");
+                    }
+                }
+                return group;
+            }
 
             group = settings.CreateGroup(groupName, false, false, true, null);
             var s = group.AddSchema<BundledAssetGroupSchema>();

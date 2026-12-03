@@ -589,17 +589,11 @@ namespace Editor.ExcelTool
         }
 
         /// <summary>
-        /// 通过枚举数值或枚举名称解析枚举值。
+        /// 按配表统一枚举口径解析（见 <see cref="Framework.Data.ConfigEnumParser"/>，ADR-015）。
         /// </summary>
         private static object ParseEnum(object value, Type enumType)
         {
-            string str = value.ToString().Trim();
-            if (int.TryParse(str, out int intValue))
-            {
-                return Enum.ToObject(enumType, intValue);
-            }
-
-            return Enum.Parse(enumType, str, ignoreCase: true);
+            return Framework.Data.ConfigEnumParser.Parse(value.ToString(), enumType);
         }
 
         /// <summary>

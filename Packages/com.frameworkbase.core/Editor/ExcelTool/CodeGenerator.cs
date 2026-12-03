@@ -385,20 +385,35 @@ namespace Editor.ExcelTool
         }
 
         /// <summary>
-        /// 写入生成数据类所需的 using 引用。
+        /// 生成数据类的 using 集合（按输出顺序）。导出期枚举校验据此模拟 C# 名字查找，
+        /// 把类型行里的简单类型名解析到与生成代码相同的类型（ADR-015）。
+        /// 配置类型允许直接声明框架枚举/自定义值类型；Foundation 是热更侧的标准依赖。
+        /// </summary>
+        public static readonly IReadOnlyList<string> DataClassUsings = new[]
+        {
+            "System",
+            "System.Collections.Generic",
+            "SQLite",
+            "Framework",
+            "Framework.Data",
+            "Framework.Foundation",
+        };
+
+        /// <summary>
+        /// 写入生成数据类所需的 using 引用；关闭 SQLite 特性时省略 SQLite。
         /// </summary>
         private void GenerateDataUsings(StringBuilder sb)
         {
-            sb.AppendLine("using System;");
-            sb.AppendLine("using System.Collections.Generic;");
-            if (_config.UseSQLiteAttributes)
+            foreach (string import in DataClassUsings)
             {
-                sb.AppendLine("using SQLite;");
+                if (import == "SQLite" && !_config.UseSQLiteAttributes)
+                {
+                    continue;
+                }
+
+                sb.AppendLine($"using {import};");
             }
-            sb.AppendLine("using Framework;");
-            sb.AppendLine("using Framework.Data;");
-            // 配置类型允许直接声明框架枚举/自定义值类型；Foundation 是热更侧的标准依赖。
-            sb.AppendLine("using Framework.Foundation;");
+
             sb.AppendLine();
         }
 
@@ -545,7 +560,7 @@ namespace Editor.ExcelTool
         /// </summary>
         private string SanitizeClassName(string name)
         {
-            return ToPascalIdentifier(name, "Config");
+            return ToClassName(name);
         }
 
         /// <summary>
@@ -553,13 +568,33 @@ namespace Editor.ExcelTool
         /// </summary>
         private string SanitizePropertyName(string name)
         {
-            return ToPascalIdentifier(name, "Value");
+            return ToPropertyName(name);
+        }
+
+        /// <summary>
+        /// 工作表名 → 生成数据类名的唯一规则。契约投影（ADR-016）引用生成类时调用，保证与生成代码同名。
+        /// </summary>
+        /// <param name="sheetName">工作表名，如 battle_unit_ref。</param>
+        /// <returns>PascalCase 类名，如 BattleUnitRef；无法转换时为 Config。</returns>
+        public static string ToClassName(string sheetName)
+        {
+            return ToPascalIdentifier(sheetName, "Config");
+        }
+
+        /// <summary>
+        /// 字段名 → 生成属性名的唯一规则。契约投影（ADR-016）引用生成属性时调用。
+        /// </summary>
+        /// <param name="fieldName">Excel 字段名。</param>
+        /// <returns>PascalCase 属性名；无法转换时为 Value。</returns>
+        public static string ToPropertyName(string fieldName)
+        {
+            return ToPascalIdentifier(fieldName, "Value");
         }
 
         /// <summary>
         /// 将任意文本规范化为 PascalCase C# 标识符，失败时使用兜底名称。
         /// </summary>
-        private string ToPascalIdentifier(string name, string fallback)
+        private static string ToPascalIdentifier(string name, string fallback)
         {
             if (string.IsNullOrWhiteSpace(name))
             {

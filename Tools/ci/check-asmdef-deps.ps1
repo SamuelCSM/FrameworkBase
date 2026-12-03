@@ -13,6 +13,8 @@
 #   R6 中间层单向（ADR-008）：L1 核心运行时层（Foundation/Kernel/Framework，不含 Editor）不得引用
 #      L2 中间层 Framework.Modules*（红点/引导等自带业务模块）；L1 只认识宿主与访问点，不认识具体模块。
 #      Editor 层可引用中间层的编译器/工具，故不在此约束内。
+#   R7 确定性原语零依赖（ADR-014）：Framework.Determinism 必须 references 为空且 noEngineReferences=true，
+#      保证引用它的战斗逻辑程序集能脱离 Unity 原样编进服务端。
 #
 # 用法：
 #   pwsh -File Tools/ci/check-asmdef-deps.ps1          # 校验，违规则 exit 1
@@ -29,6 +31,7 @@ $root = (Get-Item $PSScriptRoot).Parent.Parent.FullName
 # ── 框架自有分层（名字稳定、框架自持，故在门禁内硬编码 rank；业务/热更名一律从数据读取）──
 $tierRank = @{
     "Framework.Foundation"            = 0
+    "Framework.Determinism"           = 0
     "Framework.Protocol.Abstractions" = 0
     "Framework.Kernel"                = 1
     "Framework"                       = 2
@@ -65,12 +68,16 @@ foreach ($f in $asmFiles) {
     $autoRef = $true
     if ($null -ne $json.autoReferenced) { $autoRef = [bool]$json.autoReferenced }
 
+    $noEngine = $false
+    if ($null -ne $json.noEngineReferences) { $noEngine = [bool]$json.noEngineReferences }
+
     $rec = [pscustomobject]@{
         Name        = $name
         Path        = $f.FullName
         Refs        = $refs
         Constraints = $constraints
         AutoRef     = $autoRef
+        NoEngine    = $noEngine
     }
     if ($asms.ContainsKey($name)) {
         Add-Violation "DUP" "程序集名重复：$name（$($f.FullName) 与 $($asms[$name].Path)）"
@@ -299,11 +306,24 @@ if ($asms.ContainsKey($coreTestAsm)) {
     }
 }
 
+# ── R7 确定性原语零依赖（ADR-014）──────────────────────────────────────────────
+# 引用外部包（哪怕不是工程自有程序集）同样会把服务端拖进 Unity 编译依赖，故直接检查原始 references。
+$determinismAsm = "Framework.Determinism"
+if ($asms.ContainsKey($determinismAsm)) {
+    $rec = $asms[$determinismAsm]
+    if (@($rec.Refs).Count -gt 0) {
+        Add-Violation "R7" ("{0} 必须零引用（当前引用：{1}）" -f $determinismAsm, (@($rec.Refs) -join ","))
+    }
+    if (-not $rec.NoEngine) {
+        Add-Violation "R7" "$determinismAsm 必须声明 noEngineReferences=true"
+    }
+}
+
 # ── 结论 ──────────────────────────────────────────────────────────────────────
 Write-Host "== asmdef 依赖门禁 =="
 Write-Host ("工程自有程序集: {0} 个；热更程序集: [{1}]" -f $projectNames.Count, (@($hotUpdate) -join ", "))
 if ($violations.Count -eq 0) {
-    Write-Host "[AsmdefGate] PASS —— R1..R6 全部通过。"
+    Write-Host "[AsmdefGate] PASS —— R1..R7 全部通过。"
     exit 0
 }
 Write-Host "[AsmdefGate] FAIL —— 违规 $($violations.Count) 项："

@@ -337,9 +337,10 @@ namespace Framework.Editor.RedDot
             where T : struct
         {
             string value = String(row, field);
-            if (!Enum.TryParse(value, true, out T parsed) || !Enum.IsDefined(typeof(T), parsed))
-                throw RowError(sheet, rowIndex, $"字段 {field} 不是有效 {typeof(T).Name}：'{value}'。");
-            return (T)ExcelReader.ParseCellValue(value, typeof(T));
+            // 与运行期同一枚举口径（ADR-015）：区分大小写、整数须为已定义值、Flags 用 | 组合。
+            if (!Framework.Data.ConfigEnumParser.TryParse(value, typeof(T), out object parsed, out string enumError))
+                throw RowError(sheet, rowIndex, $"字段 {field} 不是有效 {typeof(T).Name}：{enumError}");
+            return (T)parsed;
         }
 
         private static void ValidateSheetSchema(

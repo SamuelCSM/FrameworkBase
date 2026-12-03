@@ -46,24 +46,31 @@ namespace Framework.Tests
         }
 
         [Test]
-        public void 枚举忽略大小写解析()
+        public void 枚举按统一口径解析_区分大小写()
         {
-            Assert.AreEqual(Fruit.Banana, GeneralConfigValueParser.Parse("banana", typeof(Fruit)));
+            // 与普通表同一口径（ADR-015，ConfigEnumParser）：成员名区分大小写，非法即抛出
+            Assert.AreEqual(Fruit.Banana, GeneralConfigValueParser.Parse("Banana", typeof(Fruit)));
+            Assert.Throws<System.FormatException>(() => GeneralConfigValueParser.Parse("banana", typeof(Fruit)));
         }
 
         [Test]
-        public void 可空值类型_空值返回底层默认值_有值解包()
+        public void 可空值类型_空值返回null_有值解包()
         {
-            // 可空类型先解包为底层类型：int? 的底层 int 是值类型，空值返回 default(int)=0（非 null，与原实现一致）
-            Assert.AreEqual(0, GeneralConfigValueParser.Parse("", typeof(int?)));
+            // 与普通表同一张空值语义表（ADR-015）：可空类型的空值是"没有值"，不是底层默认值
+            Assert.IsNull(GeneralConfigValueParser.Parse("", typeof(int?)));
+            Assert.IsNull(GeneralConfigValueParser.Parse(null, typeof(int?)));
             Assert.AreEqual(7, GeneralConfigValueParser.Parse("7", typeof(int?)));
         }
 
         [Test]
-        public void 空白值_值类型返回默认_引用类型返回null()
+        public void 空白值_值类型返回默认_string返回空串_集合返回空集合()
         {
             Assert.AreEqual(0, GeneralConfigValueParser.Parse("   ", typeof(int)));
-            Assert.IsNull(GeneralConfigValueParser.Parse(null, typeof(string)));
+            Assert.AreEqual(false, GeneralConfigValueParser.Parse(null, typeof(bool)));
+            Assert.AreEqual(string.Empty, GeneralConfigValueParser.Parse(null, typeof(string)));
+            Assert.AreEqual(string.Empty, GeneralConfigValueParser.Parse("", typeof(string)));
+            CollectionAssert.IsEmpty((int[])GeneralConfigValueParser.Parse(null, typeof(int[])));
+            CollectionAssert.IsEmpty((List<int>)GeneralConfigValueParser.Parse("", typeof(List<int>)));
         }
 
         [Test]

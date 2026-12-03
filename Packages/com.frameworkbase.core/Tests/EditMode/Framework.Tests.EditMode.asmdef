@@ -5,9 +5,11 @@
         "Framework",
         "Framework.Foundation",
         "Framework.Kernel",
+        "Framework.Determinism",
         "Framework.Protocol.Abstractions",
         "Framework.Editor",
         "UniTask",
+        "Unity.TextMeshPro",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],
@@ -18,7 +20,8 @@
     "allowUnsafeCode": false,
     "overrideReferences": true,
     "precompiledReferences": [
-        "nunit.framework.dll"
+        "nunit.framework.dll",
+        "SQLite-net.dll"
     ],
     "autoReferenced": false,
     "defineConstraints": [

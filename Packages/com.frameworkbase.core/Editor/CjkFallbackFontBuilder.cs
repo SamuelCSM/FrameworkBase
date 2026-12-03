@@ -23,10 +23,13 @@ namespace Framework.Editor
         private const string SourceOtfPath = "Assets/FrameworkTemplate/Fonts/Committed/SourceHanSansSC-Subset.otf";
         private const string OutputAssetPath = "Assets/FrameworkTemplate/Fonts/Committed/SourceHanSansSC SDF.asset";
 
-        // 动态字体图集参数：SDFAA + 1024²初始图集 + 9px padding，与工程既有 TMP 资产同档。
-        private const int SamplingPointSize = 90;
-        private const int AtlasPadding = 9;
+        // 动态字体图集参数：SDFAA + 1024² 图集。采样字号 48 / 内边距 5：每个汉字约占 58² 像素，单页约 290 字；
+        // 采样字号 90 / 内边距 9 时单页只装得下约 80 字，随便一个中文界面就要翻页，每页再多 1MB 显存。
+        // SDF 放大到 60pt 以内的界面字号仍然清晰。
+        private const int SamplingPointSize = 48;
+        private const int AtlasPadding = 5;
         private const int AtlasDimension = 1024;
+        private const string TempAssetPath = "Assets/FrameworkTemplate/Fonts/Committed/__CjkFallbackRebuild.asset";
 
         [MenuItem("Framework/Localization/Build CJK Fallback SDF (思源子集)")]
         public static void BuildFromMenu()
@@ -73,9 +76,18 @@ namespace Framework.Editor
                 return false;
             }
 
+            // 构建时清掉编辑器里动态补进的字形：正式包从干净的初始状态开始按需补字，不夹带开发期残留
+            var serialized = new SerializedObject(fontAsset);
+            SerializedProperty clearOnBuild = serialized.FindProperty("m_ClearDynamicDataOnBuild");
+            if (clearOnBuild != null)
+            {
+                clearOnBuild.boolValue = true;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(OutputAssetPath));
-            AssetDatabase.DeleteAsset(OutputAssetPath); // 重建幂等
-            AssetDatabase.CreateAsset(fontAsset, OutputAssetPath);
+            AssetDatabase.DeleteAsset(TempAssetPath);
+            AssetDatabase.CreateAsset(fontAsset, TempAssetPath);
 
             // 图集贴图与材质随资产存为子对象，否则重载后引用丢失。
             if (fontAsset.atlasTextures != null && fontAsset.atlasTextures.Length > 0)
@@ -91,6 +103,29 @@ namespace Framework.Editor
 
             EditorUtility.SetDirty(fontAsset);
             AssetDatabase.SaveAssets();
+
+            // 保留既有 GUID：TMP Settings 的全局回退按 GUID 引用本资产，删了重建会换 GUID，回退链静默断开。
+            // 先在临时路径生成，再只覆盖资产文件内容、保留原 .meta；首次生成（目标不存在）则直接改名过去。
+            string tempFile = Path.GetFullPath(TempAssetPath);
+            string outputFile = Path.GetFullPath(OutputAssetPath);
+            if (File.Exists(outputFile))
+            {
+                // 资产与子对象（图集、材质）的名字取自生成时的文件名，覆盖前换回正式名，免得资产里出现临时名
+                string tempName = Path.GetFileNameWithoutExtension(TempAssetPath);
+                string finalName = Path.GetFileNameWithoutExtension(OutputAssetPath);
+                File.WriteAllText(outputFile, File.ReadAllText(tempFile).Replace(tempName, finalName));
+                AssetDatabase.DeleteAsset(TempAssetPath);
+            }
+            else
+            {
+                string moveError = AssetDatabase.MoveAsset(TempAssetPath, OutputAssetPath);
+                if (!string.IsNullOrEmpty(moveError))
+                {
+                    message = "移动生成结果失败：" + moveError;
+                    return false;
+                }
+            }
+
             AssetDatabase.ImportAsset(OutputAssetPath, ImportAssetOptions.ForceUpdate);
 
             string guid = AssetDatabase.AssetPathToGUID(OutputAssetPath);

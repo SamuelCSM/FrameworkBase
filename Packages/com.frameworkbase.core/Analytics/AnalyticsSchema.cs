@@ -124,6 +124,20 @@ namespace Framework.Analytics
                 .Require("code", AnalyticsPropType.Integer)
                 .Require("reaction", AnalyticsPropType.String));
 
+            registry.Register(new AnalyticsEventSchema("perf_window")
+                .Require("window", AnalyticsPropType.Integer)
+                .Require("duration_s", AnalyticsPropType.Float)
+                .Require("frames", AnalyticsPropType.Integer)
+                .Require("avg_fps", AnalyticsPropType.Float)
+                .Require("worst_ms", AnalyticsPropType.Float)
+                .Require("jank", AnalyticsPropType.Integer)
+                .Require("severe_jank", AnalyticsPropType.Integer)
+                .Require("managed_peak_mb", AnalyticsPropType.Integer)
+                .Require("native_peak_mb", AnalyticsPropType.Integer)
+                .Require("gc_count", AnalyticsPropType.Integer)
+                .Require("scene", AnalyticsPropType.String)
+                .Require("tier", AnalyticsPropType.String));
+
             return registry;
         }
 

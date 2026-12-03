@@ -72,9 +72,10 @@ namespace Framework.Data
             Type actualType = nullableType ?? targetType;
             string text = value?.Trim();
 
+            // 空文本与 SQL NULL（value 为 null）同义：导出器对非 string 列的空单元格写 NULL（ADR-015）。
             if (string.IsNullOrEmpty(text))
             {
-                return GetEmptyValue(targetType, actualType, nullableType != null);
+                return GetEmptyValue(targetType);
             }
 
             if (actualType == typeof(string))
@@ -90,7 +91,7 @@ namespace Framework.Data
 
             if (actualType.IsEnum)
             {
-                return ParseEnum(text, actualType);
+                return ConfigEnumParser.Parse(text, actualType);
             }
 
             if (actualType.IsArray)
@@ -118,20 +119,28 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 返回空单元格对应的默认值。
+        /// 空单元格（空文本或 SQL NULL）的唯一读取语义（ADR-015），强类型解析路径与 general 表共用：
+        /// string 读回 <c>""</c>；可空类型读回 null；数组/<see cref="List{T}"/> 读回空集合；
+        /// 其余值类型（数值、bool、枚举）读回 default；其余引用类型读回 null。
+        /// 直接映射路径由 SQLite-net 对 NULL 不赋值的行为得到同一结果，由单测锁住。
         /// </summary>
-        /// <param name="targetType">声明类型。</param>
-        /// <param name="actualType">去掉 Nullable 后的实际类型。</param>
-        /// <param name="isNullable">是否为 Nullable 类型。</param>
-        /// <returns>空值对应结果。</returns>
-        private static object GetEmptyValue(Type targetType, Type actualType, bool isNullable)
+        /// <param name="targetType">字段声明类型，可为 <see cref="Nullable{T}"/>。</param>
+        /// <returns>空单元格对应的值。</returns>
+        public static object GetEmptyValue(Type targetType)
         {
+            if (targetType == null)
+            {
+                throw new ArgumentNullException(nameof(targetType));
+            }
+
+            Type nullableType = Nullable.GetUnderlyingType(targetType);
+            Type actualType = nullableType ?? targetType;
             if (actualType == typeof(string))
             {
                 return string.Empty;
             }
 
-            if (isNullable)
+            if (nullableType != null)
             {
                 return null;
             }
@@ -197,22 +206,6 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 解析枚举文本，兼容枚举名和枚举底层数值。
-        /// </summary>
-        /// <param name="text">配置文本。</param>
-        /// <param name="enumType">枚举类型。</param>
-        /// <returns>枚举值。</returns>
-        private static object ParseEnum(string text, Type enumType)
-        {
-            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long numericValue))
-            {
-                return Enum.ToObject(enumType, numericValue);
-            }
-
-            return Enum.Parse(enumType, text, ignoreCase: true);
-        }
-
-        /// <summary>
         /// 解析数组配置文本。
         /// </summary>
         /// <param name="text">配置文本。</param>
@@ -251,12 +244,13 @@ namespace Framework.Data
         }
 
         /// <summary>
-        /// 按配置集合约定拆分文本。
+        /// 按配置集合约定拆分文本：去掉可选的方括号；文本含分号或元素是值对象时只按分号拆，
+        /// 否则按逗号或分号拆，丢弃空段。导出期校验复用本方法，保证与运行期拆分一致。
         /// </summary>
         /// <param name="text">配置文本。</param>
         /// <param name="elementType">集合元素类型。</param>
         /// <returns>拆分后的元素文本。</returns>
-        private static string[] SplitCollection(string text, Type elementType)
+        public static string[] SplitCollection(string text, Type elementType)
         {
             if (string.IsNullOrWhiteSpace(text))
             {
