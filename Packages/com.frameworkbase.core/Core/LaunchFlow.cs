@@ -345,6 +345,7 @@ namespace Framework.Core
                     GameLog.Log("[LaunchFlow] 热更已关闭（AppConfig.EnableHotUpdate=false），跳过 AOT 元数据 / 热更程序集 / StartHotfix");
                     // 纯框架模式的统一确认点：无 Hotfix 入口即视为启动就绪，内容事务在此确认。
                     // 同样用 BeginCommit/EndCommit 包裹，确保确认阶段中断可前滚补完（无代码槽，仅内容/配置/version）。
+                    GameEntry.OnBeforeContentCommit?.Invoke();
                     GameEntry.HotUpdate.ContentRelease.BeginCommit();
                     GameEntry.HotUpdate.ContentRelease.ConfirmPending();
                     GameEntry.RefData.ConfirmHotUpdateDatabase();
@@ -409,6 +410,7 @@ namespace Framework.Core
                 //   2. 内容事务 Pending → Active + LKG，丢弃 Catalog 快照（当前缓存成为新 LKG Catalog）；
                 //   3. 配置数据库备份清理（新库正式生效）；
                 //   4. version.json 提交（事实源：槽清单代码版本 + 本次确认的资源版本）。
+                GameEntry.OnBeforeContentCommit?.Invoke();
                 GameEntry.HotUpdate.ContentRelease.BeginCommit();
                 GameEntry.HotUpdate.ConfirmPendingUpdate();
                 GameEntry.HotUpdate.ContentRelease.ConfirmPending();

@@ -96,6 +96,8 @@ namespace Framework.Tests
         public void 匹配_等比与非法输入()
         {
             Assert.AreEqual(1f, CanvasScalerAutoMatch.CalculateMatch(1920, 1080, 1920, 1080), "等比按高度");
+            Assert.AreEqual(1f, CanvasScalerAutoMatch.CalculateMatch(960, 540, 1920, 1080), "等比缩小按高度");
+            Assert.AreEqual(1f, CanvasScalerAutoMatch.CalculateMatch(3840, 2160, 1920, 1080), "等比放大按高度");
             Assert.AreEqual(1f, CanvasScalerAutoMatch.CalculateMatch(0, 1080, 1920, 1080), "非法输入回退安全默认");
         }
     }

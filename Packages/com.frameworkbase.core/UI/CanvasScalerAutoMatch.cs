@@ -62,9 +62,10 @@ namespace Framework
             if (screenWidth <= 0 || screenHeight <= 0 || refWidth <= 0 || refHeight <= 0)
                 return 1f;
 
-            float screenAspect = screenWidth / screenHeight;
-            float refAspect = refWidth / refHeight;
-            return screenAspect >= refAspect ? 1f : 0f;
+            // 在双精度交叉乘积上比较，避免中间除法舍入令等比分辨率落到不同侧。
+            double screenCross = (double)screenWidth * refHeight;
+            double referenceCross = (double)refWidth * screenHeight;
+            return screenCross >= referenceCross ? 1f : 0f;
         }
     }
 }
