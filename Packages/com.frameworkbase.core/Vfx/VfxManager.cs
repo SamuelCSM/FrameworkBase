@@ -12,6 +12,11 @@ namespace Framework
     /// <para>
     /// 预算超限即丢弃（返回 0）——表现降级优先于低端机卡顿/OOM，是 <see cref="DeviceTier"/> 削峰的落点。
     /// </para>
+    /// <para>
+    /// 类别（见 ADR-018）：业务用整数给特效分类并配置类别上限、预留名额与优先级。准入顺序为
+    /// 类别上限 → 总预算扣除其他类别未用满的预留 → 预算满时挤掉优先级严格更低、且不动用其预留的最早一项；
+    /// 本类别预留未用满时保证准入。未配置的类别（含默认的 0）上限不限、无预留、优先级 0。
+    /// </para>
     /// </summary>
     public sealed class VfxScheduler
     {
@@ -20,9 +25,21 @@ namespace Framework
             public int Id;
             public float Remaining; // 剩余存活秒；Manual 项忽略
             public bool Manual;     // duration<0：手动特效，Stop 前不过期
+            public int Category;
         }
 
+        private struct CategoryRule
+        {
+            public int Category;
+            public int Cap;
+            public int Reserve;
+            public int Priority;
+        }
+
+        // 按登记顺序排列：下标越小越早，挤占"最早"即取同优先级里下标最小的。
         private readonly List<Entry> _active = new List<Entry>();
+        // 类别数很少（个位数），线性表比字典更省且遍历序固定。
+        private readonly List<CategoryRule> _rules = new List<CategoryRule>();
         private int _nextId = 1;
 
         /// <summary>并发上限；&lt;=0 表示不限。</summary>
@@ -39,18 +56,73 @@ namespace Framework
         }
 
         /// <summary>
-        /// 尝试登记一个特效。超预算返回 0（应丢弃）；否则返回 &gt;0 的 id。
+        /// 配置（或改写）一个类别的预算规则。已在播的特效不受影响，之后的准入按新规则判定。
+        /// </summary>
+        /// <param name="category">业务定义的类别号。</param>
+        /// <param name="cap">本类别同时存活上限；&lt;=0 不限。</param>
+        /// <param name="reserve">预留名额：本类别未用满时，其他类别不能占用这些名额；本类别在预留内保证准入。</param>
+        /// <param name="priority">优先级，越大越重要；预算满时只挤掉严格更低的。</param>
+        /// <exception cref="ArgumentOutOfRangeException">预留为负，或上限不为 0 时预留超过上限。</exception>
+        public void ConfigureCategory(int category, int cap, int reserve, int priority)
+        {
+            if (reserve < 0 || (cap > 0 && reserve > cap))
+                throw new ArgumentOutOfRangeException(nameof(reserve), "预留须 ≥0 且不超过类别上限。");
+
+            var rule = new CategoryRule { Category = category, Cap = cap, Reserve = reserve, Priority = priority };
+            for (int i = 0; i < _rules.Count; i++)
+            {
+                if (_rules[i].Category == category)
+                {
+                    _rules[i] = rule;
+                    return;
+                }
+            }
+            _rules.Add(rule);
+        }
+
+        /// <summary>某类别当前存活数。</summary>
+        public int CountOf(int category)
+        {
+            int count = 0;
+            for (int i = 0; i < _active.Count; i++)
+                if (_active[i].Category == category) count++;
+            return count;
+        }
+
+        /// <summary>
+        /// 尝试登记一个默认类别（0）的特效。超预算返回 0（应丢弃）；否则返回 &gt;0 的 id。
         /// <paramref name="duration"/> &lt;0 视为手动特效（Stop 前不自动过期）。
         /// </summary>
-        public int TryRegister(float duration)
+        public int TryRegister(float duration) => TryRegister(duration, 0, out _);
+
+        /// <summary>
+        /// 按类别规则尝试登记一个特效。拒绝返回 0；准入返回 &gt;0 的 id，
+        /// 若为此挤掉了一项，<paramref name="evictedId"/> 为其 id（已从账本移除，调用方须回收其实例），否则为 0。
+        /// </summary>
+        /// <param name="duration">存活秒；&lt;0 为手动特效。</param>
+        /// <param name="category">类别号。</param>
+        /// <param name="evictedId">被挤掉的特效 id，没有为 0。</param>
+        public int TryRegister(float duration, int category, out int evictedId)
         {
-            if (Budget > 0 && _active.Count >= Budget)
+            evictedId = 0;
+            if (!Decide(category, out int victim))
                 return 0;
 
+            if (victim >= 0)
+            {
+                evictedId = _active[victim].Id;
+                _active.RemoveAt(victim);
+            }
+
             int id = _nextId++;
-            _active.Add(new Entry { Id = id, Remaining = duration, Manual = duration < 0f });
+            _active.Add(new Entry { Id = id, Remaining = duration, Manual = duration < 0f, Category = category });
             return id;
         }
+
+        /// <summary>
+        /// 预检：此刻登记该类别的特效会不会被准入（可能伴随挤占）。不改账本，供加载前削峰。
+        /// </summary>
+        public bool CanAdmit(int category) => Decide(category, out _);
 
         /// <summary>
         /// 推进 <paramref name="dt"/> 秒，把到期特效 id 填入 <paramref name="expired"/>（先清空）。手动特效不过期。
@@ -91,8 +163,81 @@ namespace Framework
             return false;
         }
 
-        /// <summary>清空全部（Shutdown）。</summary>
+        /// <summary>清空全部（Shutdown）。类别规则保留。</summary>
         public void Clear() => _active.Clear();
+
+        /// <summary>
+        /// 准入判定（不改账本）。返回是否准入；<paramref name="victim"/> 为需要先挤掉的项在 _active 中的下标，-1 表示无需挤占。
+        /// </summary>
+        private bool Decide(int category, out int victim)
+        {
+            victim = -1;
+            CategoryRule rule = RuleOf(category);
+            int own = CountOf(category);
+            if (rule.Cap > 0 && own >= rule.Cap)
+                return false;
+            if (Budget <= 0)
+                return true;
+
+            if (own < rule.Reserve)
+            {
+                // 预留内保证准入：名额本就为本类别留着，没空位时挤掉别处超出其预留的最低优先级项。
+                if (_active.Count < Budget)
+                    return true;
+                victim = FindVictim(int.MaxValue);
+                return victim >= 0;
+            }
+
+            if (_active.Count + UnusedReserveExcept(category) < Budget)
+                return true;
+
+            victim = FindVictim(rule.Priority);
+            return victim >= 0;
+        }
+
+        /// <summary>
+        /// 找可挤掉的项：优先级严格低于 <paramref name="belowPriority"/>、所在类别当前超出其预留（不动用别人的预留），
+        /// 取优先级最低者，同优先级取最早的。没有返回 -1。
+        /// </summary>
+        private int FindVictim(int belowPriority)
+        {
+            int victim = -1;
+            int victimPriority = int.MaxValue;
+            for (int i = 0; i < _active.Count; i++)
+            {
+                CategoryRule r = RuleOf(_active[i].Category);
+                if (r.Priority >= belowPriority || r.Priority >= victimPriority)
+                    continue;
+                if (r.Reserve > 0 && CountOf(r.Category) <= r.Reserve)
+                    continue;
+                victim = i;
+                victimPriority = r.Priority;
+            }
+            return victim;
+        }
+
+        /// <summary>除指定类别外，所有已配置类别尚未用满的预留名额之和。</summary>
+        private int UnusedReserveExcept(int category)
+        {
+            int sum = 0;
+            for (int i = 0; i < _rules.Count; i++)
+            {
+                CategoryRule r = _rules[i];
+                if (r.Category == category || r.Reserve <= 0)
+                    continue;
+                int unused = r.Reserve - CountOf(r.Category);
+                if (unused > 0) sum += unused;
+            }
+            return sum;
+        }
+
+        /// <summary>取类别规则；未配置的类别不限上限、无预留、优先级 0。</summary>
+        private CategoryRule RuleOf(int category)
+        {
+            for (int i = 0; i < _rules.Count; i++)
+                if (_rules[i].Category == category) return _rules[i];
+            return new CategoryRule { Category = category };
+        }
     }
 
     /// <summary>特效播放选项。</summary>
@@ -106,11 +251,15 @@ namespace Framework
 
         /// <summary>跟随偏移。</summary>
         public Vector3 FollowOffset;
+
+        /// <summary>预算类别（业务定义，见 <see cref="VfxManager.ConfigureCategory"/>）；默认 0 为未分类。</summary>
+        public int Category;
     }
 
     /// <summary>
-    /// 特效管理器（opt-in）：架在框架既有 <see cref="IGameObjectProvider"/>（池化取还）之上，补三件缺口——
-    /// ① 按时长/粒子自动回收；② 跟随目标；③ 按 <see cref="DeviceTier"/> 的同屏并发上限削峰。
+    /// 特效管理器（opt-in）：架在框架既有 <see cref="IGameObjectProvider"/>（池化取还）之上，补四件缺口——
+    /// ① 按时长/粒子自动回收；② 跟随目标；③ 按 <see cref="DeviceTier"/> 的同屏并发上限削峰；
+    /// ④ 按类别分配预算并按优先级挤占（ADR-018），低价值特效不会挤掉关键特效。
     /// <para>
     /// 刻意<b>不</b>做成 <c>FrameworkComponent</c> 进 GameEntry 管理清单——特效偏表现、按需接入，
     /// 由业务经 <see cref="Create"/> 创建（或直接挂组件）。访问点 <see cref="Manager"/>，未创建时为 null。
@@ -150,6 +299,26 @@ namespace Framework
 
         /// <summary>当前存活特效数。</summary>
         public int ActiveCount => _scheduler != null ? _scheduler.ActiveCount : 0;
+
+        /// <summary>某类别当前存活特效数。</summary>
+        public int ActiveCountOf(int category) => _scheduler != null ? _scheduler.CountOf(category) : 0;
+
+        /// <summary>
+        /// 配置一个预算类别（见 <see cref="VfxScheduler.ConfigureCategory"/>）。通常在创建后、首次播放前配置。
+        /// </summary>
+        /// <param name="category">业务定义的类别号，播放时经 <see cref="VfxPlayOptions.Category"/> 指定。</param>
+        /// <param name="cap">类别上限；&lt;=0 不限。</param>
+        /// <param name="reserve">预留名额。</param>
+        /// <param name="priority">优先级，越大越重要。</param>
+        public void ConfigureCategory(int category, int cap, int reserve, int priority)
+            => _scheduler.ConfigureCategory(category, cap, reserve, priority);
+
+        /// <summary>
+        /// 取句柄对应的特效实例，供播放后做一次性调整（染色、缩放）。句柄无效或已回收返回 null；
+        /// 实例回收后会被复用，不要长期持有。
+        /// </summary>
+        public GameObject GetInstance(int handle)
+            => handle > 0 && _instances.TryGetValue(handle, out ActiveVfx v) ? v.Go : null;
 
         /// <summary>
         /// 创建特效管理器（挂在新建的常驻 GameObject 上）。
@@ -213,8 +382,8 @@ namespace Framework
             if (_autoBudgetFromTier)
                 _scheduler.Budget = ResolveBudget(); // 档位可能被玩家改，取最新
 
-            // 预算预检：满了直接不加载（低端削峰，省下加载/实例化开销）。
-            if (_scheduler.Budget > 0 && _scheduler.ActiveCount >= _scheduler.Budget)
+            // 预算预检：确定会被拒就不加载（低端削峰，省下加载/实例化开销）。
+            if (!_scheduler.CanAdmit(options.Category))
                 return 0;
 
             GameObject go = await _provider.GetAsync(address, transform);
@@ -235,12 +404,20 @@ namespace Framework
             if (Mathf.Approximately(duration, 0f))
                 duration = DetectDuration(go);
 
-            int id = _scheduler.TryRegister(duration);
+            int id = _scheduler.TryRegister(duration, options.Category, out int evicted);
             if (id <= 0)
             {
                 // await 期间并发把预算占满：二次确认失败，归还实例。
                 _provider.Release(go);
                 return 0;
+            }
+
+            // 为高优先级特效腾出的名额：被挤掉的那一项已从账本移除，这里回收它的实例。
+            if (evicted > 0 && _instances.TryGetValue(evicted, out ActiveVfx victim))
+            {
+                _instances.Remove(evicted);
+                if (victim.Go != null)
+                    _provider.Release(victim.Go);
             }
 
             if (options.Follow != null)

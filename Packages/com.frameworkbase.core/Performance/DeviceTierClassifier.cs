@@ -140,5 +140,25 @@ namespace Framework.Performance
                     return 32;
             }
         }
+
+        /// <summary>
+        /// 同时发声的音效声道上限（不含音乐）。Low=16、Mid=24、High=32。返回 ≥1。
+        /// 超出时由 <see cref="SoundVoiceScheduler"/> 按优先级挤占或拒绝——几十个同时起声的音效人耳也分辨不出，
+        /// 却会占满混音 CPU 并因叠加爆音。
+        /// </summary>
+        /// <param name="tier">当前设备档位。</param>
+        /// <returns>声道上限（≥1）。</returns>
+        public static int MaxConcurrentSounds(DeviceTier tier)
+        {
+            switch (tier)
+            {
+                case DeviceTier.Low:
+                    return 16;
+                case DeviceTier.High:
+                    return 32;
+                default:
+                    return 24;
+            }
+        }
     }
 }

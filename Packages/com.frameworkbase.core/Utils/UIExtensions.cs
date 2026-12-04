@@ -47,6 +47,22 @@ namespace Framework
         // ── Button 点击 ────────────────────────────────────────────────────
 
         /// <summary>
+        /// 经 <c>AddClick</c> 绑定的点击真正生效（未被长按 / 拖拽抑制）时、业务回调执行之前触发，参数为被点击的对象。
+        /// 供业务挂点击音效、震动等统一反馈（见 ADR-018）；与 <see cref="UITracker"/> 埋点开关无关。
+        /// <c>AppendClick</c> 是在已有绑定上追加的监听，不再重复触发，避免一次点击响两声。只在主线程触发。
+        /// </summary>
+        public static event Action<GameObject> ClickPerformed;
+
+        /// <summary>触发 <see cref="ClickPerformed"/>；订阅者异常只记日志，不打断业务点击回调。</summary>
+        private static void RaiseClickPerformed(GameObject go)
+        {
+            Action<GameObject> handler = ClickPerformed;
+            if (handler == null) return;
+            try { handler(go); }
+            catch (Exception ex) { GameLog.Error("UIExtensions.ClickPerformed 订阅者异常：" + ex); }
+        }
+
+        /// <summary>
         /// 跟踪单个 <see cref="Button"/> 上由 <see cref="AddClick(Button, UnityAction)"/> 绑定的业务回调，
         /// 重复绑定时只替换业务回调本身，避免误删 <c>UITargetRegistry</c> 等框架监听器。
         /// </summary>
@@ -82,6 +98,7 @@ namespace Framework
             {
                 if (UIEventListener.ConsumeClickSuppression(btn.gameObject)) return;
                 UITracker.Record(btn.gameObject, UIEventType.Click);
+                RaiseClickPerformed(btn.gameObject);
                 action.Invoke();
             };
             slot.Handler = wrapped;
@@ -121,6 +138,7 @@ namespace Framework
             listener.clickHandler = _ =>
             {
                 UITracker.Record(go, UIEventType.Click);
+                RaiseClickPerformed(go);
                 action.Invoke();
             };
         }
