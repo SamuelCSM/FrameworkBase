@@ -1161,3 +1161,43 @@ C# 9 下要手写拆分乘法，热路径更慢且更容易写错。16 位小数
 业务在加载期安装钩子，可抛异常拒绝当前内容；框架不捕获为成功、不提升 LKG，沿 LaunchFlow 既有未确认内容回滚路径处理。
 钩子不能进入登录、修改用户存档或产生不可回滚副作用。已加载 DLL/Catalog 不能进程内卸载，失败后必须中止当前启动并重启恢复。
 未注册的框架壳维持原有行为，框架不引用或识别任何游戏规则。业务须在安装生命周期内幂等覆盖自己的挂点。
+
+## ADR-018：音效声道调度、常驻资源与设置持久化；特效按类别分配预算（2026-12-04）
+
+**状态**：已采纳。
+
+**背景**：业务（首个是 TotalWarfare V-1 战斗反馈）一个渲染帧内可能触发几十次同名音效与特效。原 `AudioManager`
+池耗尽即新建 `AudioSource`、每次播放都异步加载、`position == Vector3.zero` 隐式当 2D、没有衰减 / 音高 / 音量随机参数、
+音量重启即丢；`VfxScheduler` 只有一个总数，低价值的命中特效可以把必杀、升级特效挤出预算。
+
+**决策**：
+
+1. **声道调度纯核 `SoundVoiceScheduler`**（不依赖 UnityEngine）：按地址限并发（超出挤掉同地址最早的一个）与最短间隔（拒绝），
+   按设备档位限总声道（`DeviceTierResourceTuning.MaxConcurrentSounds`：16 / 24 / 32）；总声道满时只挤掉优先级**严格更低**
+   的最早声音，同级或更高则拒绝新声音，避免同级互挤造成的“断音风暴”。`AudioSourcePool` 不再超出总声道新建。
+2. **逐声音参数 `SoundProfile`**（引用类型，业务按音效缓存一份，播放时零分配）：音量与随机幅度、音高范围、优先级、
+   并发上限、最短间隔、空间模式与衰减（Min / Max 距离、Linear / Logarithmic、Spread，固定关闭多普勒）。
+   参数到 `AudioSource` 的换算是纯函数 `SoundParameterResolver`，随机源可注入以便单测。
+3. **2D / 3D 显式化**：`PlaySoundAsync` 的位置参数改为 `Vector3?`，`null` 为 2D、有值为 3D；`SoundProfile.Spatial`
+   可强制 2D / 3D。原点是合法的世界坐标，不再被当成“未指定”。传 `Vector3` 的既有调用源码兼容。
+   俯视 / 第三人称等镜头下听者放在哪里属于业务（框架只提供衰减参数）。
+4. **常驻资源**：`RegisterResidentClip(address, clip)` 让业务登记自己持有的 `AudioClip`（运行期生成、Resources 加载等）；
+   `PreloadAsync(addresses)` 经 `ResourceManager` 加载并常驻，返回 `AudioPreloadGroup`，释放即退租。两者统一按引用计数管理，
+   播放中的声音也计一次引用，登记方提前释放不会让在播的声音失去资源。常驻资源可经同步的 `TryPlaySound` 播放（不加载、
+   不分配、不跨帧），异步接口命中常驻时也不再加载。
+5. **设置持久化**：主 / 音乐 / 音效音量与静音经 `IAudioSettingsStore` 读写，默认实现走 `SaveManager` 的设备级偏好
+   （键 `Framework.Audio.*`，不分账号）。`OnInit` 读取；修改只置脏，`OnUpdate` 去抖 0.5 秒落盘，`OnShutdown` 强制落盘，
+   避免拖动滑条时每帧写 PlayerPrefs。
+6. **特效类别预算**：`VfxScheduler.ConfigureCategory(category, cap, reserve, priority)`，类别是业务定义的整数，框架不认识
+   任何业务名词。准入顺序：类别上限 → 总预算扣除其他类别**未用满的预留** → 满时挤掉优先级严格更低、且不动用其预留的最早一项；
+   本类别预留未用满时保证准入。未配置类别（类别 0）的行为与原先完全一致。`VfxManager.GetInstance(handle)` 供业务在播放后
+   做染色等一次性调整。
+7. **点击反馈钩子**：`UIExtensions.ClickPerformed` 在经 `AddClick` 绑定的点击真正生效（未被长按 / 拖拽抑制）时触发，
+   供业务挂点击音效等反馈；与 `UITracker` 埋点开关无关。`AppendClick` 是追加监听，不重复触发。
+
+**放弃了什么**：
+
+- 没有把“同一渲染帧内多次事件合并为一次带强度的播放”做进框架：哪些事件可以合并、合并后如何表达强度是业务语义，
+  框架只保证声道层面的上限与间隔。
+- 没有做混音分组（AudioMixer Group）与侧链压缩：当前三档音量足够，引入 Mixer 资产会让纯代码装配的工程多一份资源依赖。
+- 没有让 `VfxManager` 进 `GameEntry` 管理清单：维持 opt-in，由业务按场景创建与销毁。

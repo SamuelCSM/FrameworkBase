@@ -19,6 +19,16 @@
 
 ### 新增
 
+- **音效声道调度、常驻资源与设置持久化；特效按类别分配预算（ADR-018）**：
+  `AudioManager` 新增 `SoundProfile`（音量 / 随机音量与音调、优先级、同 ID 并发上限与最小间隔、2D/3D 与衰减距离）与
+  `SoundVoiceScheduler`：全局声道上限按设备档位 16 / 24 / 32（`DeviceTierResourceTuning.MaxConcurrentSounds`），
+  同 ID 超并发抢最老的、间隔内拒绝，总量满时只抢优先级严格更低的声道；`PlaySoundAsync` 位置改为 `Vector3?`（null 即 2D）。
+  常驻资源 `RegisterResidentClip` / `PreloadAsync`（引用计数）+ 同步 `TryPlaySound`（零加载延迟、稳态不分配）；
+  音量设置经 `SaveManager` 偏好持久化（防抖 0.5 s，退出时 `FlushSettings`）。
+  `VfxScheduler` / `VfxManager` 支持类别（`ConfigureCategory` 的上限 / 预留 / 优先级，`VfxPlayOptions.Category`），
+  `GetInstance(handle)` 取实例做染色等后处理。`UIExtensions.ClickPerformed`：经 `AddClick` 绑定的按钮生效时的全局钩子（点击音）。
+  EditMode 新增 `SoundSchedulingTests` 19 例、`VfxSchedulerTests` 类别 8 例。
+
 - **确定性模拟原语 `Framework.Determinism`（ADR-014，零依赖叶子程序集，`noEngineReferences`）**：
   Q47.16 定点数 `Fix64`（整数四则/取整/逐位开方）、`FixVector2`（长度/归一化/`MoveTowards`）、
   PCG32 `DeterministicRandom`（与官方序列逐位一致，状态可导出恢复）、FNV-1a `StateHasher`（不同步检测）、
