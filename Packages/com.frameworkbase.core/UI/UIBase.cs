@@ -165,17 +165,21 @@ namespace Framework
             OnClose();
             DisposeAllSubscriptions();
 
-            await UIAnimator.PlayCloseAsync(GameObject, AnimConfig);
+            // 界面对象可能已被引擎先行销毁（见 ForceClose），动画开始前或播放途中都可能发生：只跳过对它的操作
+            if (GameObject != null) await UIAnimator.PlayCloseAsync(GameObject, AnimConfig);
 
-            GameObject.SetActive(false);
-
-            // 动画结束后重置 CanvasGroup，确保下次 Open 时状态干净
-            var cg = GameObject.GetComponent<CanvasGroup>();
-            if (cg != null)
+            if (GameObject != null)
             {
-                cg.alpha          = 1f;
-                cg.interactable   = true;
-                cg.blocksRaycasts = true;
+                GameObject.SetActive(false);
+
+                // 动画结束后重置 CanvasGroup，确保下次 Open 时状态干净
+                var cg = GameObject.GetComponent<CanvasGroup>();
+                if (cg != null)
+                {
+                    cg.alpha          = 1f;
+                    cg.interactable   = true;
+                    cg.blocksRaycasts = true;
+                }
             }
 
             OnCloseComplete();
@@ -187,7 +191,9 @@ namespace Framework
             _isOpened = false;
             OnClose();
             DisposeAllSubscriptions();
-            GameObject.SetActive(false);
+            // 进程退出或场景整体卸载时引擎销毁对象的顺序不定，界面对象可能先于持有窗口的业务对象被销毁；
+            // 关闭的回调与订阅注销照常完成，只跳过对已销毁对象的操作（与 UISubModule.Hide 一致）
+            if (GameObject != null) GameObject.SetActive(false);
         }
 
         internal override void DestroyUI()
