@@ -620,6 +620,7 @@ public sealed class FriendsPresenterSource
 - `OnClose()`：关闭时调用（动画前），适合解除展示期引用、停止输入响应。
 - `OnCloseComplete()`：退出动画播放完毕后调用，适合释放动画期间仍需保持的引用。
 - `OnDestroy()`：窗口销毁时调用，适合释放长期订阅和对象。
+- 打开失败：`OnInit` 抛异常时界面对象按来源回收、窗口不登记；`OnOpen` 或进入动画抛异常时按"打开后立即关闭"收尾（`OnClose` → `OnDestroy`，界面对象不回池，被覆盖的栈顶恢复显示）。两种情况异常都原样抛给 `OpenUIAsync` 的调用方，因此 `OnClose` 须容忍 `OnOpen` 只执行了一半。
 
 ```csharp
 public sealed class ExampleWindow : UIBase<ExampleView>
