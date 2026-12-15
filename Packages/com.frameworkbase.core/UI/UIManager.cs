@@ -327,7 +327,7 @@ namespace Framework
         /// <summary>
         /// 异步加载并打开 UI，播放进入动画后返回窗口实例。
         /// </summary>
-        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记。</exception>
+        /// <exception cref="Exception">窗口 OnInit / OnOpen 抛出的异常原样上抛，此时窗口已注销、界面对象已回收。</exception>
         public async UniTask<TWindow> OpenUIAsync<TWindow>(
             object userData = null, bool usePool = true)
             where TWindow : UIBaseCore, new()
@@ -344,7 +344,7 @@ namespace Framework
         }
 
         /// <summary>按稳定 ID 打开窗口；配置、引导、任务等运行时编排使用。</summary>
-        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记。</exception>
+        /// <exception cref="Exception">窗口 OnInit / OnOpen 抛出的异常原样上抛，此时窗口已注销、界面对象已回收。</exception>
         public async UniTask<UIBaseCore> OpenUIAsync(
             int windowId,
             object userData = null,
@@ -726,7 +726,7 @@ namespace Framework
         /// <param name="userData">透传给窗口 OnOpen 的业务数据；复用在途任务时以首个调用方的数据为准。</param>
         /// <param name="usePool">Prefab 窗口是否经对象池取用。</param>
         /// <returns>打开完成的窗口；加载或构建失败返回 null。</returns>
-        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛；复用在途任务的调用方收到同一异常。</exception>
+        /// <exception cref="Exception">窗口 OnInit / OnOpen 抛出的异常原样上抛；复用在途任务的调用方收到同一异常。</exception>
         private async UniTask<UIBaseCore> OpenUIInternalAsync(
             UIRegisterInfo info,
             object userData,
@@ -770,7 +770,8 @@ namespace Framework
         /// <param name="userData">透传给窗口 OnOpen 的业务数据。</param>
         /// <param name="usePool">Prefab 窗口是否经对象池取用。</param>
         /// <returns>打开完成的窗口；加载、构建失败返回 null。</returns>
-        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记。</exception>
+        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记；
+        /// OnOpen 或打开动画抛出的异常同样原样上抛，此时窗口已关闭、注销，界面对象已回收。</exception>
         private async UniTask<UIBaseCore> OpenUICoreAsync(
             UIRegisterInfo info,
             object userData,
@@ -872,7 +873,13 @@ namespace Framework
             }
 
             PublishLifecycle(info.Id, UIWindowPhase.Opening, window, uiObj);
-            await window.OpenWithAnimAsync(userData);
+            try { await window.OpenWithAnimAsync(userData); }
+            catch
+            {
+                GameLog.Warning($"[UIManager] 窗口 OnOpen 失败，已关闭并回收界面对象: {type.FullName}");
+                AbandonFailedOpen(window, type, source);
+                throw;
+            }
             // 打开动画期间已被关闭：Closing/Closed 已经发布过，不能再补一个 Ready 让订阅方以为窗口可交互。
             if (!window.IsOpened)
             {
@@ -886,6 +893,36 @@ namespace Framework
 
         private int GetWindowId(Type type)
             => type != null && _windowIdsByType.TryGetValue(type, out int id) ? id : 0;
+
+        /// <summary>
+        /// 收尾一次已登记但打开失败（OnOpen 或打开动画抛异常）的窗口：按"打开后立即关闭"处理，
+        /// 发布 Closing / Closed 与已发布的 Opening 配对，OnClose 照常回调以撤销 OnOpen 已完成的部分，
+        /// 恢复被它覆盖的栈顶、销毁遮罩，界面对象不放回池复用。失败途中已被关闭的窗口不再重复关闭。
+        /// 收尾本身抛异常时只记录并强制注销、按来源回收界面对象，调用方收到的仍是打开时的原异常。
+        /// </summary>
+        /// <param name="window">打开失败的窗口。</param>
+        /// <param name="type">窗口类型。</param>
+        /// <param name="source">界面对象的来源。</param>
+        private void AbandonFailedOpen(UIBaseCore window, Type type, UIObjectSource source)
+        {
+            if (!_uiGameObjects.ContainsKey(window)) return;
+            try
+            {
+                CloseUI(window, destroy: true);
+            }
+            catch (Exception ex)
+            {
+                GameLog.Error($"[UIManager] 打开失败后的关闭收尾异常: {type.FullName} - {ex}");
+                RemoveFromTracking(window, type);
+                DestroyBlocker(window);
+                if (_uiGameObjects.TryGetValue(window, out GameObject uiObj))
+                {
+                    _uiGameObjects.Remove(window);
+                    _uiObjectSources.Remove(window);
+                    DisposeUIObject(type, uiObj, source);
+                }
+            }
+        }
 
         private void PublishLifecycle(int windowId, UIWindowPhase phase, UIBaseCore instance, GameObject root)
         {
