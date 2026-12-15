@@ -415,7 +415,8 @@ namespace Framework
             ui.ForceClose();
 
             PublishLifecycle(GetWindowId(type), UIWindowPhase.Closed, ui, uiObj);
-            if (uiObj != null)
+            // 登记过对象就要清登记，即便对象已被引擎先行销毁（Unity 判空为真，但引用仍在）
+            if (!ReferenceEquals(uiObj, null))
             {
                 RecycleOrDestroy(ui, type, uiObj, destroy);
                 _uiGameObjects.Remove(ui);
@@ -1019,7 +1020,14 @@ namespace Framework
                 source = recorded;
                 _uiObjectSources.Remove(ui);
             }
-            if (uiObj == null) return;
+            if (ReferenceEquals(uiObj, null)) return;
+            // 界面对象已被引擎先行销毁（进程退出、场景整体卸载）时不能放回池复用：收尾窗口逻辑，并让来源注销它
+            if (uiObj == null)
+            {
+                ui?.DestroyUI();
+                DisposeUIObject(type, uiObj, source);
+                return;
+            }
 
             if (!destroy && source == UIObjectSource.Pool && _uiPools.TryGetValue(type, out var pool))
             {
@@ -1036,11 +1044,11 @@ namespace Framework
         /// 走 ReleaseInstance 归还实例句柄、代码工厂产物直接销毁。不触发窗口逻辑的 DestroyUI。
         /// </summary>
         /// <param name="type">窗口类型，用于定位对象池。</param>
-        /// <param name="uiObj">待回收的 GameObject；null 时忽略。</param>
+        /// <param name="uiObj">待回收的 GameObject；null 时忽略，已被引擎销毁时只注销登记。</param>
         /// <param name="source">该 GameObject 的来源。</param>
         private void DisposeUIObject(Type type, GameObject uiObj, UIObjectSource source)
         {
-            if (uiObj == null) return;
+            if (ReferenceEquals(uiObj, null)) return;
             switch (source)
             {
                 case UIObjectSource.Pool when _uiPools.TryGetValue(type, out var pool):
@@ -1051,6 +1059,7 @@ namespace Framework
                     break;
                 default:
                     // 编辑器非运行态（EditMode 测试、编辑器工具）不允许 Destroy，只能立即销毁。
+                    if (uiObj == null) break;
                     if (Application.isPlaying) GameObject.Destroy(uiObj);
                     else GameObject.DestroyImmediate(uiObj);
                     break;
