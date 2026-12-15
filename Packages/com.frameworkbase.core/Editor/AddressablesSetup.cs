@@ -68,13 +68,34 @@ namespace Framework.Editor
                 return group;
             }
 
-            group = settings.CreateGroup(groupName, false, false, true, null);
-            var s = group.AddSchema<BundledAssetGroupSchema>();
-            s.BuildPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteBuildPath);
-            s.LoadPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteLoadPath);
-            s.BundleMode = BundledAssetGroupSchema.BundlePackingMode.PackTogether;
-            group.AddSchema<ContentUpdateGroupSchema>();
+            group = CreateBundledGroup(settings, groupName,
+                AddressableAssetSettings.kRemoteBuildPath, AddressableAssetSettings.kRemoteLoadPath);
             Debug.Log($"[Addressables] 自动创建远端分组 [{groupName}]");
+            return group;
+        }
+
+        /// <summary>
+        /// 新建 PackTogether 打包的分组（BundledAssetGroupSchema + ContentUpdateGroupSchema），
+        /// 构建/加载路径指向给定 Profile 变量，并保证路径随下一次 SaveAssets 落盘。
+        /// </summary>
+        /// <param name="settings">目标 Addressables Settings。</param>
+        /// <param name="groupName">分组名。</param>
+        /// <param name="buildPathVariable">构建路径 Profile 变量名，如 <see cref="AddressableAssetSettings.kRemoteBuildPath"/>。</param>
+        /// <param name="loadPathVariable">加载路径 Profile 变量名，如 <see cref="AddressableAssetSettings.kRemoteLoadPath"/>。</param>
+        internal static AddressableAssetGroup CreateBundledGroup(
+            AddressableAssetSettings settings, string groupName,
+            string buildPathVariable, string loadPathVariable)
+        {
+            var group = settings.CreateGroup(groupName, false, false, true, null);
+            var schema = group.AddSchema<BundledAssetGroupSchema>();
+            schema.BuildPath.SetVariableByName(settings, buildPathVariable);
+            schema.LoadPath.SetVariableByName(settings, loadPathVariable);
+            schema.BundleMode = BundledAssetGroupSchema.BundlePackingMode.PackTogether;
+            // schema 是独立资产：AddSchema 内部已按默认 Local 路径落盘一次，且 Validate 换掉了 BuildPath/LoadPath 实例，
+            // 新实例没有挂 OnValueChanged 标脏回调。不显式标脏，后续 SaveAssets 不会重写它，上面的设置只留在内存，
+            // 编辑器重启或 batchmode 退出后分组退回 Local 路径。
+            EditorUtility.SetDirty(schema);
+            group.AddSchema<ContentUpdateGroupSchema>();
             return group;
         }
     }
@@ -330,12 +351,8 @@ namespace Framework.Editor
             // 确保 Framework 本地分组存在（唯一的特殊分组，随包内置）
             if (settings.FindGroup("Framework") == null)
             {
-                var g = settings.CreateGroup("Framework", false, false, true, null);
-                var s = g.AddSchema<BundledAssetGroupSchema>();
-                s.BuildPath.SetVariableByName(settings, AddressableAssetSettings.kLocalBuildPath);
-                s.LoadPath.SetVariableByName(settings, AddressableAssetSettings.kLocalLoadPath);
-                s.BundleMode = BundledAssetGroupSchema.BundlePackingMode.PackTogether;
-                g.AddSchema<ContentUpdateGroupSchema>();
+                AddrHelper.CreateBundledGroup(settings, "Framework",
+                    AddressableAssetSettings.kLocalBuildPath, AddressableAssetSettings.kLocalLoadPath);
                 Debug.Log("[Addressables] 创建本地分组 [Framework]");
             }
 
