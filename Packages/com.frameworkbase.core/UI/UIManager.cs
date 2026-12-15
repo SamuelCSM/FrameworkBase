@@ -327,6 +327,7 @@ namespace Framework
         /// <summary>
         /// 异步加载并打开 UI，播放进入动画后返回窗口实例。
         /// </summary>
+        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记。</exception>
         public async UniTask<TWindow> OpenUIAsync<TWindow>(
             object userData = null, bool usePool = true)
             where TWindow : UIBaseCore, new()
@@ -343,6 +344,7 @@ namespace Framework
         }
 
         /// <summary>按稳定 ID 打开窗口；配置、引导、任务等运行时编排使用。</summary>
+        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记。</exception>
         public async UniTask<UIBaseCore> OpenUIAsync(
             int windowId,
             object userData = null,
@@ -723,6 +725,7 @@ namespace Framework
         /// <param name="userData">透传给窗口 OnOpen 的业务数据；复用在途任务时以首个调用方的数据为准。</param>
         /// <param name="usePool">Prefab 窗口是否经对象池取用。</param>
         /// <returns>打开完成的窗口；加载或构建失败返回 null。</returns>
+        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛；复用在途任务的调用方收到同一异常。</exception>
         private async UniTask<UIBaseCore> OpenUIInternalAsync(
             UIRegisterInfo info,
             object userData,
@@ -760,12 +763,13 @@ namespace Framework
 
         /// <summary>
         /// 实际执行一次窗口创建：取得 GameObject（代码工厂 / 对象池 / Addressables 实例化）→ 创建逻辑实例 →
-        /// 登记跟踪与导航栈 → 播放打开动画。任一步失败都按 GameObject 来源回收，不留句柄或池内悬挂对象。
+        /// 登记跟踪与导航栈 → 播放打开动画。登记前任一步失败都按 GameObject 来源回收，不留句柄或池内悬挂对象。
         /// </summary>
         /// <param name="info">窗口注册信息。</param>
         /// <param name="userData">透传给窗口 OnOpen 的业务数据。</param>
         /// <param name="usePool">Prefab 窗口是否经对象池取用。</param>
-        /// <returns>打开完成的窗口；失败返回 null。</returns>
+        /// <returns>打开完成的窗口；加载、构建失败返回 null。</returns>
+        /// <exception cref="Exception">窗口 OnInit 抛出的异常原样上抛，此时界面对象已回收且未登记。</exception>
         private async UniTask<UIBaseCore> OpenUICoreAsync(
             UIRegisterInfo info,
             object userData,
@@ -821,7 +825,16 @@ namespace Framework
                 return null;
             }
 
-            window.Initialize(info.Layer, view, uiObj);
+            // Initialize 内会回调业务 OnInit，抛异常时窗口尚未登记，只需按来源回收界面对象；
+            // 异常原样上抛，调用方依赖它走自己的失败恢复。
+            try { window.Initialize(info.Layer, view, uiObj); }
+            catch
+            {
+                GameLog.Warning($"[UIManager] 窗口 OnInit 失败，已回收界面对象: {type.FullName}");
+                DisposeUIObject(type, uiObj, source);
+                throw;
+            }
+
             if (!_openedUIs.TryGetValue(type, out List<UIBaseCore> list))
             {
                 list = new List<UIBaseCore>();
@@ -1037,7 +1050,9 @@ namespace Framework
                     Core.GameEntry.Resource.ReleaseInstance(uiObj);
                     break;
                 default:
-                    GameObject.Destroy(uiObj);
+                    // 编辑器非运行态（EditMode 测试、编辑器工具）不允许 Destroy，只能立即销毁。
+                    if (Application.isPlaying) GameObject.Destroy(uiObj);
+                    else GameObject.DestroyImmediate(uiObj);
                     break;
             }
         }
