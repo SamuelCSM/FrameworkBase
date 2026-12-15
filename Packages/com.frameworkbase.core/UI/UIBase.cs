@@ -18,7 +18,7 @@ namespace Framework
         /// <summary>窗口所在的 UI 层级，在 Initialize 时由 UIManager 指定</summary>
         public abstract UILayer Layer         { get; }
 
-        /// <summary>是否已完成初始化（Initialize 调用后为 true，整个生命周期内不会重置）</summary>
+        /// <summary>是否已完成初始化（Initialize 成功后为 true，此后不会重置；OnInit 抛异常时保持 false）</summary>
         public abstract bool    IsInitialized { get; }
 
         /// <summary>窗口绑定的 View 类型，由 <see cref="UIBase{TView}"/> 自动提供。</summary>
@@ -26,7 +26,7 @@ namespace Framework
 
         /// <summary>
         /// 初始化窗口（UIManager 内部调用，每个实例仅调用一次）。
-        /// 完成后触发 OnInit 钩子。
+        /// 完成后触发 OnInit 钩子；OnInit 抛异常时释放其已托管的订阅与句柄、回到未初始化状态并原样上抛。
         /// </summary>
         internal abstract void    Initialize(UILayer layer, UIView view, GameObject go);
 
@@ -120,7 +120,17 @@ namespace Framework
             GameObject      = go;
             _isInitialized  = true;
 
-            OnInit();
+            try { OnInit(); }
+            catch
+            {
+                // 初始化失败的实例会被 UIManager 丢弃：释放 OnInit 已托管的订阅与句柄并回到未初始化状态，
+                // 不让丢弃的窗口继续收事件或持有视图。异常原样上抛。
+                DisposeAllSubscriptions();
+                _isInitialized = false;
+                View           = null;
+                GameObject     = null;
+                throw;
+            }
         }
 
         internal override async UniTask OpenWithAnimAsync(object userData = null)
