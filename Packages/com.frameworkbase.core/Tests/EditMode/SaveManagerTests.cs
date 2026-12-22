@@ -2,9 +2,11 @@ using System;
 using System.Collections;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Cysharp.Threading.Tasks;
 using Framework.Save;
 using Framework.Serialization;
+using Framework.Storage;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -367,6 +369,265 @@ namespace Framework.Tests
 
             Assert.IsFalse(SaveManager.Instance.HasSave<ProfileSave>());
         });
+
+        [UnityTest]
+        public IEnumerator 写盘中途删除当前账号_删除等写盘结束且不留残档() => UniTask.ToCoroutine(
+            () => 写盘中途整体删除_不留残档(() => SaveManager.Instance.DeleteCurrentUserSaves()));
+
+        [UnityTest]
+        public IEnumerator 写盘中途删除全设备存档_删除等写盘结束且不留残档() => UniTask.ToCoroutine(
+            () => 写盘中途整体删除_不留残档(() => SaveManager.Instance.DeleteAllSaves()));
+
+        /// <summary>
+        /// 把第一次写档卡在"临时文件已打开、尚未改名"处，再排入同槽位的第二次写档，随后在主线程整体删除。
+        /// 覆盖写盘已开始与仍在排队两种在途状态。
+        /// </summary>
+        /// <param name="delete">被测的整体删除入口。</param>
+        private static async UniTask 写盘中途整体删除_不留残档(Action delete)
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                storage.GateNextWrite();
+                UniTask writing = SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "ghost", coins = 9 });
+                storage.WaitUntilGated();
+                UniTask queued = SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "queued", coins = 10 });
+
+                Exception deleteError = null;
+                try { delete(); }
+                catch (Exception e) { deleteError = e; }
+
+                // 先收完两次写档再断言：断言提前退出会把未观察的异常漏给后续用例。
+                Exception writeError = await CaptureAsync(writing);
+                Exception queuedError = await CaptureAsync(queued);
+
+                Assert.IsNull(deleteError, "删除不得因在途写入占用文件而失败");
+                Assert.IsNull(writeError, "被作废的写入应视为已取消");
+                Assert.IsNull(queuedError, "排队中被作废的写入应视为已取消");
+                Assert.IsFalse(storage.DeletedDuringGatedIo, "删目录不得与存档文件 IO 重叠");
+                Assert.IsFalse(storage.DirectoryExists(Path.GetDirectoryName(SavePath<ProfileSave>())),
+                    "删除之后账号目录不得残留或被在途写入重新创建");
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator 其他账号写盘中途删除当前账号_不影响其他账号() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                storage.GateNextWrite();
+                UniTask writing = SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "keep", coins = 77 });
+                storage.WaitUntilGated();
+
+                SaveManager.Instance.SetCurrentUser(_user + "_other");
+                SaveManager.Instance.DeleteCurrentUserSaves();
+                SaveManager.Instance.SetCurrentUser(_user);
+                await writing;
+
+                var loaded = await SaveManager.Instance.LoadAsync<ProfileSave>();
+                Assert.AreEqual("keep", loaded.nickname, "删除一个账号不得作废另一个账号的在途写入");
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator 读盘中途删除当前账号_删除不因文件被读取而失败() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                await SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "reading", coins = 1 });
+                storage.GateNextRead();
+                UniTask<ProfileSave> loading = SaveManager.Instance.LoadAsync<ProfileSave>();
+                storage.WaitUntilGated();
+
+                Exception deleteError = null;
+                try { SaveManager.Instance.DeleteCurrentUserSaves(); }
+                catch (Exception e) { deleteError = e; }
+                await loading;
+
+                Assert.IsNull(deleteError, "删除不得因在途读取占用文件而失败");
+                Assert.IsFalse(storage.DeletedDuringGatedIo, "删目录不得与存档文件 IO 重叠");
+                Assert.IsFalse(SaveManager.Instance.HasSave<ProfileSave>());
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator 已作废写入的IO失败_视为取消() => UniTask.ToCoroutine(async () =>
+        {
+            foreach (Exception failure in new Exception[]
+                     { new DirectoryNotFoundException("gone"), new UnauthorizedAccessException("busy") })
+            {
+                using (var storage = new GatedSaveStorage())
+                {
+                    storage.GateNextWrite(failure);
+                    UniTask writing = SaveManager.Instance.SaveAsync(new ProfileSave { coins = 1 });
+                    storage.WaitUntilGated();
+                    SaveManager.Instance.DeleteCurrentUserSaves();
+
+                    Assert.IsNull(await CaptureAsync(writing), "目标存档已删除，写入失败没有需要上报的后果");
+                    Assert.IsFalse(SaveManager.Instance.HasSave<ProfileSave>());
+                }
+            }
+        });
+
+        [UnityTest]
+        public IEnumerator 未作废写入的IO失败_照常抛出() => UniTask.ToCoroutine(async () =>
+        {
+            foreach (Exception failure in new Exception[]
+                     { new IOException("disk full"), new UnauthorizedAccessException("denied") })
+            {
+                using (var storage = new GatedSaveStorage())
+                {
+                    storage.FailNextWrite(failure);
+                    Exception actual = await CaptureAsync(SaveManager.Instance.SaveAsync(new ProfileSave { coins = 1 }));
+                    Assert.AreSame(failure, actual, "没有删除发生时，真实 IO 错误必须交给调用方");
+                }
+            }
+        });
+
+        /// <summary>等待任务结束并取回异常，正常结束返回 null。</summary>
+        private static async UniTask<Exception> CaptureAsync(UniTask task)
+        {
+            try
+            {
+                await task;
+                return null;
+            }
+            catch (Exception e)
+            {
+                return e;
+            }
+        }
+
+        /// <summary>
+        /// 可控存储替身（仅测试）：构造即替换 <see cref="FileStorages.Shared"/>，释放时还原并清理。
+        /// 能把一次存档读/写卡在"文件句柄已打开"的中途，直到删目录执行完毕或超时。
+        /// 所有路径重定向到临时沙盒——DeleteAllSaves 会清空整个 saves 目录，不能碰开发机上的真实存档。
+        /// </summary>
+        private sealed class GatedSaveStorage : IFileStorage, IDisposable
+        {
+            /// <summary>
+            /// 卡住的 IO 等待删目录的上限。删除与 IO 互斥时，删除必然等到这个上限之后才执行；
+            /// 不互斥时，主线程会在上限内闯进来，被 <see cref="DeletedDuringGatedIo"/> 记录。
+            /// </summary>
+            private const int GateTimeoutMs = 1000;
+
+            private readonly IFileStorage _previous = FileStorages.Shared;
+            private readonly LocalFileStorage _inner = new LocalFileStorage();
+            private readonly string _sandbox =
+                Path.Combine(Application.temporaryCachePath, "SaveRace_" + Guid.NewGuid().ToString("N"));
+            private readonly string _realRoot = Application.persistentDataPath;
+            private readonly ManualResetEventSlim _gated = new ManualResetEventSlim();
+            private readonly ManualResetEventSlim _deleteAttempted = new ManualResetEventSlim();
+
+            private bool _gateWrite;
+            private bool _gateRead;
+            private Exception _writeFailure;
+            private volatile bool _insideGate;
+
+            /// <summary>删目录是否发生在读/写被卡住期间。</summary>
+            public bool DeletedDuringGatedIo { get; private set; }
+
+            public GatedSaveStorage() => FileStorages.Shared = this;
+
+            /// <summary>让下一次写档卡在临时文件打开处；<paramref name="failure"/> 非空时放行后抛出它。</summary>
+            public void GateNextWrite(Exception failure = null)
+            {
+                _gateWrite = true;
+                _writeFailure = failure;
+            }
+
+            /// <summary>让下一次读档卡在文件打开处。</summary>
+            public void GateNextRead() => _gateRead = true;
+
+            /// <summary>让下一次写档直接抛出指定异常，不卡住。</summary>
+            public void FailNextWrite(Exception failure) => _writeFailure = failure;
+
+            /// <summary>阻塞到读/写已进入卡点，保证随后的删除落在 IO 中途。</summary>
+            public void WaitUntilGated()
+                => Assert.IsTrue(_gated.Wait(10000), "测试前提：存档 IO 应已进入卡点");
+
+            public void AtomicWriteText(string path, string content, string backupPath = null)
+            {
+                path = Map(path);
+                Exception failure = _writeFailure;
+                _writeFailure = null;
+                if (_gateWrite)
+                {
+                    _gateWrite = false;
+                    string temp = path + ".tmp";
+                    using (new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                        HoldGate();
+                    if (failure == null)
+                    {
+                        File.WriteAllText(temp, content);
+                        File.Move(temp, path);
+                        return;
+                    }
+                }
+                if (failure != null) throw failure;
+                _inner.AtomicWriteText(path, content, Map(backupPath));
+            }
+
+            public string ReadText(string path)
+            {
+                path = Map(path);
+                if (_gateRead)
+                {
+                    _gateRead = false;
+                    using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        HoldGate();
+                }
+                return _inner.ReadText(path);
+            }
+
+            public void DeleteDirectory(string path, bool recursive)
+            {
+                if (_insideGate) DeletedDuringGatedIo = true;
+                try { _inner.DeleteDirectory(Map(path), recursive); }
+                finally { _deleteAttempted.Set(); }
+            }
+
+            /// <summary>进入卡点并等待删目录执行完毕或超时。调用方须已持有文件句柄。</summary>
+            private void HoldGate()
+            {
+                _insideGate = true;
+                _gated.Set();
+                _deleteAttempted.Wait(GateTimeoutMs);
+                _insideGate = false;
+            }
+
+            private string Map(string path)
+                => path != null && path.StartsWith(_realRoot, StringComparison.Ordinal)
+                    ? _sandbox + path.Substring(_realRoot.Length)
+                    : path;
+
+            public bool FileExists(string path) => _inner.FileExists(Map(path));
+            public bool DirectoryExists(string path) => _inner.DirectoryExists(Map(path));
+            public void EnsureDirectory(string path) => _inner.EnsureDirectory(Map(path));
+            public void EnsureParentDirectory(string filePath) => _inner.EnsureParentDirectory(Map(filePath));
+            public string[] ReadLines(string path) => _inner.ReadLines(Map(path));
+            public byte[] ReadBytes(string path) => _inner.ReadBytes(Map(path));
+            public void WriteText(string path, string content) => _inner.WriteText(Map(path), content);
+            public void WriteLines(string path, string[] lines) => _inner.WriteLines(Map(path), lines);
+            public void WriteBytes(string path, byte[] bytes) => _inner.WriteBytes(Map(path), bytes);
+            public void AppendText(string path, string content) => _inner.AppendText(Map(path), content);
+            public void AppendBytes(string path, byte[] bytes) => _inner.AppendBytes(Map(path), bytes);
+            public void MoveFile(string sourcePath, string destinationPath)
+                => _inner.MoveFile(Map(sourcePath), Map(destinationPath));
+            public void DeleteFile(string path) => _inner.DeleteFile(Map(path));
+            public bool TryDeleteFile(string path) => _inner.TryDeleteFile(Map(path));
+            public long GetFileSize(string path) => _inner.GetFileSize(Map(path));
+            public UniTask<byte[]> ReadBytesAsync(string path) => _inner.ReadBytesAsync(Map(path));
+            public UniTask WriteTextAsync(string path, string content) => _inner.WriteTextAsync(Map(path), content);
+
+            /// <summary>还原全局存储并清理沙盒。须在相关读写全部结束后调用。</summary>
+            public void Dispose()
+            {
+                FileStorages.Shared = _previous;
+                _inner.DeleteDirectory(_sandbox, recursive: true);
+                _gated.Dispose();
+                _deleteAttempted.Dispose();
+            }
+        }
 
         [UnityTest]
         public IEnumerator 写档途中删除无关类型或无关槽位_不误删在途存档() => UniTask.ToCoroutine(async () =>

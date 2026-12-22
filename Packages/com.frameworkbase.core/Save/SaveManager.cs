@@ -71,6 +71,16 @@ namespace Framework.Save
         /// <summary>_inFlightSaves 自身的短临界区锁，不覆盖任何文件 IO。</summary>
         private readonly object _inFlightSavesGate = new object();
 
+        /// <summary>
+        /// 存档物理 IO 与删除的互斥：读写文件持共享锁（不同档案仍可并行），删除持独占锁。
+        /// 目录递归删除与正在打开、改名的文件重叠时，删除方会因占用失败，写入方会因目录消失失败。
+        /// <para>
+        /// 只允许包住一段同步文件 IO，<b>绝不跨 await</b>：持有者因此不依赖主线程即可释放，
+        /// 主线程删除只会等完已经开始的那几次磁盘操作，不会死锁。
+        /// </para>
+        /// </summary>
+        private readonly ReaderWriterLockSlim _saveIoLock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
+
         /// <summary>单次在途写档的作废跟踪令牌，绑定该次写入所属账号与目标主档路径。</summary>
         private sealed class InFlightSaveToken
         {
@@ -375,29 +385,13 @@ namespace Framework.Save
                 await fileLock.Semaphore.WaitAsync();
                 try
                 {
-                    // 等锁期间目标档案被删除：写下去等于把玩家（或 RTBF 流程）刚删掉的存档复活。
-                    if (IsSaveInvalidated(saveToken))
-                    {
-                        GameLog.Warning($"[SaveManager] 写档期间存档已被删除，放弃写入 type={typeof(T).Name} slot={slot}");
-                        return;
-                    }
+                    bool written = await UniTask.RunOnThreadPool(
+                        () => TryWriteSaveFile(saveToken, userDir, envelopeJson, backupPath));
 
-                    await UniTask.RunOnThreadPool(() =>
+                    // 写完之后才被作废的，文件由随后取得独占锁的删除清掉，这里只需不报"写档成功"。
+                    if (!written || IsSaveInvalidated(saveToken))
                     {
-                        FileStorages.Shared.EnsureDirectory(userDir);
-                        FileStorages.Shared.AtomicWriteText(savePath, envelopeJson, backupPath);
-                    });
-
-                    // 写盘途中目标档案被删除：删除是同步的、不等在途写入，因此由写入方负责把刚落盘的文件补删掉。
-                    // 这样"删除后不留残档"这一最终状态成立，代价是残档短暂存在过——对账号注销与 RTBF 足够。
-                    if (IsSaveInvalidated(saveToken))
-                    {
-                        await UniTask.RunOnThreadPool(() =>
-                        {
-                            FileStorages.Shared.TryDeleteFile(savePath);
-                            FileStorages.Shared.TryDeleteFile(backupPath);
-                        });
-                        GameLog.Warning($"[SaveManager] 写档落盘后发现存档已被删除，已回收残档 type={typeof(T).Name} slot={slot}");
+                        GameLog.Warning($"[SaveManager] 写档期间存档已被删除，本次写入取消 type={typeof(T).Name} slot={slot}");
                         return;
                     }
                 }
@@ -411,6 +405,37 @@ namespace Framework.Save
             finally
             {
                 UnregisterInFlightSave(saveToken);
+            }
+        }
+
+        /// <summary>
+        /// 在共享 IO 锁内把封包落盘，由线程池调用。作废检查与写盘同处一个锁区间：
+        /// 删除先作废令牌、再取独占锁，所以这里要么看到作废而不写，要么写完后被删除清掉，不会复活存档。
+        /// </summary>
+        /// <param name="token">本次写档的跟踪令牌。</param>
+        /// <param name="userDir">发起写档时的账号目录。</param>
+        /// <param name="envelopeJson">已加密签名的封包文本。</param>
+        /// <param name="backupPath">备份档路径。</param>
+        /// <returns>已落盘返回 true；写入已被删除作废返回 false。未作废时的 IO 异常照常抛出。</returns>
+        private bool TryWriteSaveFile(InFlightSaveToken token, string userDir, string envelopeJson, string backupPath)
+        {
+            _saveIoLock.EnterReadLock();
+            try
+            {
+                if (IsSaveInvalidated(token)) return false;
+
+                FileStorages.Shared.EnsureDirectory(userDir);
+                FileStorages.Shared.AtomicWriteText(token.SavePath, envelopeJson, backupPath);
+                return true;
+            }
+            // 目标存档已被要求删除，写不进去与"取消"等价；令牌未作废时过滤器不命中，真实 IO 错误交给调用方。
+            catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && IsSaveInvalidated(token))
+            {
+                return false;
+            }
+            finally
+            {
+                _saveIoLock.ExitReadLock();
             }
         }
 
@@ -453,11 +478,10 @@ namespace Framework.Save
 
             foreach (var path in paths)
             {
-                if (!FileStorages.Shared.FileExists(path)) continue;
-
                 try
                 {
-                    var raw      = FileStorages.Shared.ReadText(path);
+                    if (!TryReadSaveFile(path, out string raw)) continue;
+
                     var envelope = JsonSerializers.Shared.FromJson<SaveEnvelope>(raw);
 
                     var encrypted = Convert.FromBase64String(envelope.d);
@@ -488,6 +512,26 @@ namespace Framework.Save
 
             GameLog.Log($"[SaveManager] 无有效存档 user={userId} type={typeof(T).Name} slot={slot}，使用默认值");
             return new T();
+        }
+
+        /// <summary>
+        /// 在共享 IO 锁内读出存档文本，由线程池调用。解密与迁移回调留在锁外，不拖长删除方的等待。
+        /// </summary>
+        /// <param name="path">主档或备份档路径。</param>
+        /// <param name="raw">文件内容；文件不存在时为 null。</param>
+        /// <returns>文件存在返回 true。</returns>
+        private bool TryReadSaveFile(string path, out string raw)
+        {
+            _saveIoLock.EnterReadLock();
+            try
+            {
+                raw = FileStorages.Shared.FileExists(path) ? FileStorages.Shared.ReadText(path) : null;
+                return raw != null;
+            }
+            finally
+            {
+                _saveIoLock.ExitReadLock();
+            }
         }
 
         // 完整性校验：只接受 hmac256c，常数时间比较。方案标识不匹配一律拒绝——每多接受一种旧方案
@@ -539,8 +583,24 @@ namespace Framework.Save
 
         // 删除一律同步、且不获取档案锁：档案锁会被 SaveAsync 持有跨越 await，
         // 主线程若在此阻塞等待它，写入的续体就永远回不到主线程，直接死锁。
-        // 因此改由删除递增世代号、在途写入自行发现并回收残档（见 SaveAsync），
-        // 换取删除接口保持同步语义，不改 ISaveService 契约。
+        // 因此删除分两步：先作废匹配的在途写入令牌，再持独占 IO 锁删文件（见 _saveIoLock）。
+        // 顺序不能颠倒：先删后作废，排队中的写入会在两步之间落盘，把存档复活。
+        // 主线程至多等待已经开始的磁盘操作，删除接口得以保持同步语义。
+
+        /// <summary>独占 IO 锁后同步执行删除。调用前须已作废匹配作用域的在途写入。</summary>
+        /// <param name="delete">只做文件删除的同步操作，不得再读写存档或等待异步任务。</param>
+        private void DeleteExclusively(Action delete)
+        {
+            _saveIoLock.EnterWriteLock();
+            try
+            {
+                delete();
+            }
+            finally
+            {
+                _saveIoLock.ExitWriteLock();
+            }
+        }
 
         /// <summary>
         /// 删除当前账号指定类型 + 槽位的存档（包括备份）。
@@ -550,8 +610,12 @@ namespace Framework.Save
         {
             string targetPath = SlotPath<T>(slot);
             InvalidateInFlightSavesByPath(targetPath);
-            TryDeleteFile(targetPath);
-            TryDeleteFile(BackupPath<T>(slot));
+            string backupPath = BackupPath<T>(slot);
+            DeleteExclusively(() =>
+            {
+                FileStorages.Shared.TryDeleteFile(targetPath);
+                FileStorages.Shared.TryDeleteFile(backupPath);
+            });
             GameLog.Log($"[SaveManager] 已删除存档 user={_currentUserId} type={typeof(T).Name} slot={slot}");
         }
 
@@ -561,7 +625,8 @@ namespace Framework.Save
         public void DeleteCurrentUserSaves()
         {
             InvalidateInFlightSavesByUser(_currentUserId);
-            FileStorages.Shared.DeleteDirectory(UserDir, recursive: true);
+            string userDir = UserDir;
+            DeleteExclusively(() => FileStorages.Shared.DeleteDirectory(userDir, recursive: true));
             GameLog.Log($"[SaveManager] 已删除账号 {_currentUserId} 的全部存档");
         }
 
@@ -572,13 +637,8 @@ namespace Framework.Save
         {
             InvalidateAllInFlightSaves();
             var root = Path.Combine(Application.persistentDataPath, "saves");
-            FileStorages.Shared.DeleteDirectory(root, recursive: true);
+            DeleteExclusively(() => FileStorages.Shared.DeleteDirectory(root, recursive: true));
             GameLog.Log("[SaveManager] 已删除全设备所有存档");
-        }
-
-        private static void TryDeleteFile(string path)
-        {
-            FileStorages.Shared.TryDeleteFile(path);
         }
 
         /// <summary>
