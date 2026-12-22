@@ -7,6 +7,9 @@
 
 ### 修复
 
+- **删除存档与在途读写竞争**：`SaveManager` 递归删目录与线程池文件 IO 之间没有互斥，Windows 上删除会因文件占用抛
+  `IOException`，写入方会因目录消失或拒绝访问失败并漏出未观察异常。存档 IO 持共享锁、删除持独占锁（只包同步 IO，不跨 await）；
+  已作废写入的 IO 失败视为取消，未作废的照常抛出。删除接口仍同步，契约不变。
 - **TMP 动态多图集字体翻页空引用**：TMP 3.0.7 的 `TMP_FontAsset.m_AtlasTexture` 不参与序列化、只在读 `atlasTexture`
   属性时惰性赋值，而开第二页图集（`SetupNewAtlasTexture`）直接读该字段——编辑器里一旦动态补字写满第一页即抛
   NullReferenceException，并把半截状态写回入库字体资产（编辑器 Play 验收因此带 Error）。新增
