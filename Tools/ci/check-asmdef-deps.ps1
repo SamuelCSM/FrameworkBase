@@ -44,12 +44,16 @@ function Add-Violation([string]$rule, [string]$msg) {
     $script:violations.Add(("[{0}] {1}" -f $rule, $msg))
 }
 
-# ── 1) 收集工程自有 asmdef（排除 Library/PackageCache/Temp 下的外部包）──────────
-$asmFiles = Get-ChildItem -Path $root -Recurse -Filter *.asmdef -File |
-    Where-Object {
-        $_.FullName -notmatch "[\\/]Library[\\/]" -and
-        $_.FullName -notmatch "[\\/]Temp[\\/]"
-    }
+# ── 1) 收集工程自有 asmdef ─────────────────────────────────────────────────────
+# 只扫 Unity 编译工程自有代码的两个源码根：Assets 与 Packages（内嵌包）。仓库根下还会有
+# Library/PackageCache（外部包）、嵌套的 git 工作树等其他 asmdef 来源，它们不属于本工程；
+# 混进来既会误报 DUP，也会掩盖真实违规：本工程缺失的热更 asmdef 会被别处的同名文件补上，R4 照样通过。
+# 源码根缺失时 Get-ChildItem 直接抛错中断，不会以"零程序集"通过。
+$sourceRoots = @(
+    (Join-Path $root "Assets"),
+    (Join-Path $root "Packages")
+)
+$asmFiles = Get-ChildItem -LiteralPath $sourceRoots -Recurse -Filter *.asmdef -File
 
 $asms = @{}        # name -> record
 $nameByGuid = @{}  # meta guid -> asm name
