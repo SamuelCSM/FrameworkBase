@@ -11,6 +11,20 @@ namespace Framework.Editor
     // ════════════════════════════════════════════════════════════════
     // 共享工具（内部使用，对外不暴露）
     // ════════════════════════════════════════════════════════════════
+
+    /// <summary><see cref="AddrHelper.RegisterOrFixEntry"/> 对单个资源的处理结果，Editor 工具层内部使用。</summary>
+    internal enum EntrySyncResult
+    {
+        /// <summary>已登记且地址正确，未做任何改动。</summary>
+        Unchanged,
+
+        /// <summary>原先未登记，已新建条目。</summary>
+        Added,
+
+        /// <summary>已登记但地址不对，已在原分组内修正。</summary>
+        AddressFixed,
+    }
+
     internal static class AddrHelper
     {
         // ── 唯一需要配置的常量 ────────────────────────────────────
@@ -44,6 +58,37 @@ namespace Framework.Editor
             return slash >= 0 ? rel.Substring(0, slash) : null;
         }
 
+        /// <summary>
+        /// 使单个资源的条目符合目录约定，是自动登记与全量同步共用的唯一登记入口。
+        /// 已登记的资源留在当前分组，只修正地址——使用方可以把一个目录拆进多个分组；
+        /// 目录同名分组只在确实需要新建条目时才获取或创建。
+        /// </summary>
+        /// <param name="settings">登记目标；返回值不是 <see cref="EntrySyncResult.Unchanged"/> 时由调用方标脏并保存。</param>
+        /// <param name="guid">资源 GUID。</param>
+        /// <param name="groupName">未登记时归入的分组名，见 <see cref="GroupName"/>。</param>
+        /// <param name="address">期望地址，见 <see cref="Address"/>。</param>
+        /// <param name="logTag">日志前缀，用于区分触发来源。</param>
+        internal static EntrySyncResult RegisterOrFixEntry(
+            AddressableAssetSettings settings, string guid, string groupName, string address, string logTag)
+        {
+            var existing = settings.FindAssetEntry(guid);
+            if (existing == null)
+            {
+                var group = GetOrCreateRemoteGroup(settings, groupName);
+                var entry = settings.CreateOrMoveEntry(guid, group, false, false);
+                entry.address = address;
+                entry.SetLabel(Label, true, true, false);
+                Debug.Log($"[{logTag}] 注册 [{groupName}] {address}");
+                return EntrySyncResult.Added;
+            }
+
+            if (existing.address == address) return EntrySyncResult.Unchanged;
+
+            Debug.Log($"[{logTag}] 修正 [{existing.parentGroup.Name}] {existing.address}  →  {address}");
+            existing.address = address;
+            return EntrySyncResult.AddressFixed;
+        }
+
         /// <summary>获取或自动创建远端分组（目录名即分组名，若分组已存在但路径仍为默认 Local 则自动修正为 Remote）。</summary>
         internal static AddressableAssetGroup GetOrCreateRemoteGroup(
             AddressableAssetSettings settings, string groupName)
@@ -51,20 +96,7 @@ namespace Framework.Editor
             var group = settings.FindGroup(groupName);
             if (group != null)
             {
-                var existingSchema = group.GetSchema<BundledAssetGroupSchema>();
-                if (existingSchema != null)
-                {
-                    string curBuild = existingSchema.BuildPath.GetName(settings);
-                    string curLoad = existingSchema.LoadPath.GetName(settings);
-                    if (curBuild != AddressableAssetSettings.kRemoteBuildPath ||
-                        curLoad != AddressableAssetSettings.kRemoteLoadPath)
-                    {
-                        existingSchema.BuildPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteBuildPath);
-                        existingSchema.LoadPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteLoadPath);
-                        EditorUtility.SetDirty(existingSchema);
-                        Debug.Log($"[Addressables] 修正远端分组 [{groupName}] 构建/加载路径为 Remote");
-                    }
-                }
+                EnsureRemotePaths(settings, group);
                 return group;
             }
 
@@ -72,6 +104,24 @@ namespace Framework.Editor
                 AddressableAssetSettings.kRemoteBuildPath, AddressableAssetSettings.kRemoteLoadPath);
             Debug.Log($"[Addressables] 自动创建远端分组 [{groupName}]");
             return group;
+        }
+
+        /// <summary>
+        /// 把已存在分组的构建/加载路径修正为 Remote 并标脏 schema，随下一次 SaveAssets 落盘；
+        /// 路径已正确或分组没有 <see cref="BundledAssetGroupSchema"/> 时不做改动。
+        /// </summary>
+        internal static void EnsureRemotePaths(AddressableAssetSettings settings, AddressableAssetGroup group)
+        {
+            var schema = group.GetSchema<BundledAssetGroupSchema>();
+            if (schema == null) return;
+
+            if (schema.BuildPath.GetName(settings) == AddressableAssetSettings.kRemoteBuildPath &&
+                schema.LoadPath.GetName(settings) == AddressableAssetSettings.kRemoteLoadPath) return;
+
+            schema.BuildPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteBuildPath);
+            schema.LoadPath.SetVariableByName(settings, AddressableAssetSettings.kRemoteLoadPath);
+            EditorUtility.SetDirty(schema);
+            Debug.Log($"[Addressables] 修正远端分组 [{group.Name}] 构建/加载路径为 Remote");
         }
 
         /// <summary>
@@ -122,7 +172,8 @@ namespace Framework.Editor
         /// <summary>
         /// 幂等操作：扫描 ResourcesOut，使 Addressables 与磁盘完全一致。
         ///   • 新文件       → 注册为独立条目，分组 = 一级目录名（按需自动创建）
-        ///   • 地址不规范   → 自动修正为无扩展名相对路径
+        ///   • 地址不规范   → 自动修正为无扩展名相对路径，条目留在当前分组
+        ///   • 路径非远端   → 已存在的目录同名分组，构建/加载路径修正为 Remote
         ///   • 文件已删除   → 移除对应条目
         /// 初次使用、批量导入、或自动注册失效时执行。
         /// </summary>
@@ -132,6 +183,15 @@ namespace Framework.Editor
             var settings = GetOrInitSettings();
             if (settings == null) return;
 
+            SyncAssets(settings);
+        }
+
+        /// <summary>
+        /// 对给定 Settings 执行一次全量同步并落盘；<see cref="RegisterAssets"/> 传入工程默认 Settings。
+        /// </summary>
+        /// <param name="settings">同步目标，不得为空，须已持久化为资产。</param>
+        internal static void SyncAssets(AddressableAssetSettings settings)
+        {
             int added = 0, updated = 0, removed = 0, skipped = 0;
 
             // ── Step 1：收集磁盘上所有受支持的资产 ───────────────
@@ -152,8 +212,9 @@ namespace Framework.Editor
             }
 
             // ── Step 2：移除已不存在文件所对应的旧条目 ───────────
-            var managed = new HashSet<string> { "Framework" };
-            foreach (var v in toRegister.Values) managed.Add(v.groupName);
+            var directoryGroups = new HashSet<string>();
+            foreach (var v in toRegister.Values) directoryGroups.Add(v.groupName);
+            var managed = new HashSet<string>(directoryGroups) { "Framework" };
 
             foreach (var group in settings.groups)
             {
@@ -169,33 +230,23 @@ namespace Framework.Editor
                 }
             }
 
-            // ── Step 3：注册或修正 ────────────────────────────────
+            // ── Step 3：纠偏已存在的目录同名分组 ─────────────────
+            // 条目都已登记的分组不会经过 Step 4 的建组路径，Local 路径只能在这里修正；缺少的分组不在此创建。
+            foreach (string groupName in directoryGroups)
+            {
+                var group = settings.FindGroup(groupName);
+                if (group != null) AddrHelper.EnsureRemotePaths(settings, group);
+            }
+
+            // ── Step 4：注册或修正条目 ────────────────────────────
             foreach (var kv in toRegister)
             {
-                string guid      = kv.Key;
-                string groupName = kv.Value.groupName;
-                string address   = kv.Value.address;
-
-                var group    = AddrHelper.GetOrCreateRemoteGroup(settings, groupName);
-                var existing = settings.FindAssetEntry(guid);
-
-                if (existing == null)
+                switch (AddrHelper.RegisterOrFixEntry(
+                    settings, kv.Key, kv.Value.groupName, kv.Value.address, "Addressables"))
                 {
-                    var entry = settings.CreateOrMoveEntry(guid, group, false, false);
-                    entry.address = address;
-                    entry.SetLabel(AddrHelper.Label, true, true, false);
-                    Debug.Log($"[Addressables] 注册 [{groupName}] {address}");
-                    added++;
-                }
-                else if (existing.address != address)
-                {
-                    Debug.Log($"[Addressables] 修正 [{groupName}] {existing.address}  →  {address}");
-                    existing.address = address;
-                    updated++;
-                }
-                else
-                {
-                    skipped++;
+                    case EntrySyncResult.Added:        added++;   break;
+                    case EntrySyncResult.AddressFixed: updated++; break;
+                    default:                           skipped++; break;
                 }
             }
 
@@ -365,9 +416,8 @@ namespace Framework.Editor
     /// 资产导入自动注册（AssetPostprocessor，无菜单，自动触发）
     ///
     /// 文件放入 Assets/ResourcesOut/ 子目录 → Unity 导入时自动：
-    ///   ① 按一级目录名获取（或创建）分组
-    ///   ② 注册为独立条目，地址 = 无扩展名相对路径
-    ///   ③ 打上 remote label
+    ///   • 未登记 → 按一级目录名获取（或创建）分组，注册为独立条目，地址 = 无扩展名相对路径，打上 remote label
+    ///   • 已登记 → 留在当前分组，仅在地址不对时修正地址，不新建分组、不改分组路径
     /// 无需手动勾选 Addressable，无需手动跑菜单。
     /// </summary>
     // ════════════════════════════════════════════════════════════════
@@ -387,7 +437,13 @@ namespace Framework.Editor
             if (dirty) { EditorUtility.SetDirty(settings); AssetDatabase.SaveAssets(); }
         }
 
-        private static bool TryRegister(AddressableAssetSettings settings, string assetPath)
+        /// <summary>
+        /// 导入或移动后登记单个资源；不受管的路径（文件夹、不支持的扩展名、不在一级子目录下）直接忽略。
+        /// </summary>
+        /// <param name="settings">登记目标，不得为空。</param>
+        /// <param name="assetPath">已完成导入的资源路径。</param>
+        /// <returns>true 表示条目有改动，调用方须标脏并保存 <paramref name="settings"/>。</returns>
+        internal static bool TryRegister(AddressableAssetSettings settings, string assetPath)
         {
             if (AssetDatabase.IsValidFolder(assetPath)) return false;
 
@@ -401,26 +457,8 @@ namespace Framework.Editor
             string guid = AssetDatabase.AssetPathToGUID(assetPath);
             if (string.IsNullOrEmpty(guid)) return false;
 
-            var group    = AddrHelper.GetOrCreateRemoteGroup(settings, groupName);
-            var existing = settings.FindAssetEntry(guid);
-
-            if (existing == null)
-            {
-                var entry = settings.CreateOrMoveEntry(guid, group, false, false);
-                entry.address = address;
-                entry.SetLabel(AddrHelper.Label, true, true, false);
-                Debug.Log($"[AutoRegister] 注册 [{groupName}] {address}");
-                return true;
-            }
-
-            if (existing.address != address)
-            {
-                Debug.Log($"[AutoRegister] 修正 {existing.address}  →  {address}");
-                existing.address = address;
-                return true;
-            }
-
-            return false;
+            return AddrHelper.RegisterOrFixEntry(settings, guid, groupName, address, "AutoRegister")
+                != EntrySyncResult.Unchanged;
         }
     }
 }

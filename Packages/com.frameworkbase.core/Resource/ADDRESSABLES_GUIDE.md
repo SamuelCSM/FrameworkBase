@@ -25,6 +25,7 @@ label = remote
 - label = `remote`，热更下载按它聚合。
 - 新增一级目录 = 新增分组，无需改代码。
 - 导入时 `AddressableAutoRegistrar` 自动注册。
+- 目录名只决定新资源的初始分组；已登记到其它分组的资源留在原分组，自动注册与全量同步只修正地址，不会补建目录同名分组。
 - 批量变更后执行 `Framework -> Register Assets (Sync ResourcesOut)` 全量对齐。
 
 例子：
