@@ -26,6 +26,9 @@
 
 ### 新增
 
+- **登录前的准入钩子**（ADR-019）：`GameEntry.OnBeforeLoginAsync` 返回之前不恢复旧会话、不自动登录、不打开登录界面，
+  首次启动的隐私同意挂在这里；登出后再次登录前会重新执行。抛异常时不登录，隔 1 秒重试。未注册时行为不变。
+
 - **音效声道调度、常驻资源与设置持久化；特效按类别分配预算（ADR-018）**：
   `AudioManager` 新增 `SoundProfile`（音量 / 随机音量与音调、优先级、同 ID 并发上限与最小间隔、2D/3D 与衰减距离）与
   `SoundVoiceScheduler`：全局声道上限按设备档位 16 / 24 / 32（`DeviceTierResourceTuning.MaxConcurrentSounds`），

@@ -23,6 +23,7 @@ namespace Framework.Tests
             public readonly Queue<UniTaskCompletionSource<LoginResult>> LoginGates =
                 new Queue<UniTaskCompletionSource<LoginResult>>();
             public UniTaskCompletionSource EnterGate;
+            public Func<UniTask> BeforeLogin;
             public bool ThrowOnEnter;
             public bool ThrowOnExit;
 
@@ -34,6 +35,7 @@ namespace Framework.Tests
             {
                 Flow = new AppFlow(new AppFlowHooks
                 {
+                    BeforeLoginAsync = _ => BeforeLogin?.Invoke() ?? UniTask.CompletedTask,
                     RunLoginAsync = token =>
                     {
                         var gate = new UniTaskCompletionSource<LoginResult>();
@@ -129,6 +131,42 @@ namespace Framework.Tests
             h.CompleteLogin("u2");
             await WaitUntilAsync(() => h.Flow.CurrentState == AppFlowState.InGame, "u2 进入 InGame");
             CollectionAssert.AreEqual(new[] { "bind:u2", "enter:u2" }, h.Calls.GetRange(7, 2));
+            await h.ShutdownAsync();
+        });
+
+        [UnityTest]
+        public System.Collections.IEnumerator 登录准入_放行前不登录_每次登录前都执行() => UniTask.ToCoroutine(async () =>
+        {
+            using var h = new Harness();
+            var gate = new UniTaskCompletionSource();
+            int asked = 0;
+            h.BeforeLogin = () => { asked++; return gate.Task; };
+            h.Start();
+            for (int i = 0; i < 5; i++) await UniTask.Yield();
+            Assert.AreEqual(1, asked);
+            CollectionAssert.IsEmpty(h.Calls, "准入没有放行，不得开始登录");
+
+            gate.TrySetResult();
+            await WaitUntilAsync(() => h.LoginGates.Count == 1, "放行后开始登录");
+            h.CompleteLogin("u1");
+            await WaitUntilAsync(() => h.Flow.CurrentState == AppFlowState.InGame, "进入 InGame");
+            h.Flow.RequestLogout("consent_revoked");
+            await WaitUntilAsync(() => asked == 2, "登出后重新执行准入");
+            await h.ShutdownAsync();
+        });
+
+        [UnityTest]
+        public System.Collections.IEnumerator 登录准入_抛异常时不登录并重试() => UniTask.ToCoroutine(async () =>
+        {
+            using var h = new Harness();
+            int asked = 0;
+            h.BeforeLogin = () => ++asked == 1 ? throw new InvalidOperationException("gate failed") : UniTask.CompletedTask;
+            h.Start();
+            CollectionAssert.IsEmpty(h.Calls, "准入失败不得登录");
+            Assert.AreEqual(1, h.Errors.Count);
+
+            await WaitUntilAsync(() => h.Calls.Contains("login-start"), "重试放行后登录", maxFrames: 100000);
+            Assert.AreEqual(2, asked);
             await h.ShutdownAsync();
         });
 

@@ -21,6 +21,8 @@ if (!PrivacyConsent.IsAccepted(PolicyVersion))
 }
 ```
 
+登录请求带设备标识，所以弹窗要挂在 `GameEntry.OnBeforeLoginAsync`：它返回之前框架不会恢复旧会话或自动登录。
+
 状态变化广播 `GameMessage.PrivacyConsentChanged`（参数 int 版本号，0=撤回）。
 iOS ATT / 个性化广告授权走渠道能力：`GameEntry.Sdk.Privacy.RequestTrackingConsentAsync()`。
 

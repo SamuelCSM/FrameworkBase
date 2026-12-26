@@ -31,6 +31,12 @@ namespace Framework.Core
     /// </summary>
     public sealed class AppFlowHooks
     {
+        /// <summary>
+        /// 登录前的准入（隐私同意等），每次进入登录活动前都会执行，返回即放行。
+        /// 失败关闭：抛异常时不登录，稍后重新执行准入；其余钩子的异常是隔离后继续，只有这里不能放过去。
+        /// </summary>
+        public Func<CancellationToken, UniTask> BeforeLoginAsync { get; set; }
+
         /// <summary>必填。交互式登录活动：失败应在内部重试，仅在成功（或取消）时返回。</summary>
         public Func<CancellationToken, UniTask<LoginResult>> RunLoginAsync { get; set; }
 
@@ -78,6 +84,9 @@ namespace Framework.Core
     /// </summary>
     public sealed class AppFlow : IDisposable
     {
+        /// <summary>登录准入失败后隔多久重试（毫秒），避免持续失败时空转刷日志。</summary>
+        private const int GateRetryDelayMs = 1000;
+
         private readonly AppFlowHooks _hooks;
         private readonly AsyncStateMachine<AppFlowState, AppFlowTrigger> _machine;
         private readonly object _signalSync = new object();
@@ -118,7 +127,7 @@ namespace Framework.Core
             => _machine.GetHistorySnapshot();
 
         /// <summary>
-        /// 主循环：登录活动 → 身份贯通 → 转 InGame（业务入口）→ 等登出 → 转 Login（拆卸）→ 循环。
+        /// 主循环：登录准入 → 登录活动 → 身份贯通 → 转 InGame（业务入口）→ 等登出 → 转 Login（拆卸）→ 循环。
         /// 只允许驱动一次；<paramref name="cancellationToken"/>（应用退出）取消时静默收束，
         /// application_quit 的业务退出由宿主在退出路径直接调用，不经本循环。
         /// </summary>
@@ -138,6 +147,8 @@ namespace Framework.Core
                         await _machine.RecoverAsync(AppFlowState.Login, cancellationToken);
                         continue;
                     }
+
+                    if (!await PassLoginGateAsync(cancellationToken)) continue;
 
                     // ── Login 态活动：交互式登录（失败由登录流程内部重试，仅成功返回）──
                     LoginResult login = await _hooks.RunLoginAsync(cancellationToken);
@@ -173,6 +184,24 @@ namespace Framework.Core
             {
                 // 应用退出：正常收束。
             }
+        }
+
+        /// <summary>执行登录准入；没有准入时直接放行，抛异常时返回 false，由主循环重来。</summary>
+        private async UniTask<bool> PassLoginGateAsync(CancellationToken cancellationToken)
+        {
+            if (_hooks.BeforeLoginAsync == null) return true;
+            try
+            {
+                await _hooks.BeforeLoginAsync(cancellationToken);
+                return true;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                ReportError("登录准入异常，不进入登录，稍后重试", ex);
+            }
+
+            await UniTask.Delay(GateRetryDelayMs, ignoreTimeScale: true, cancellationToken: cancellationToken);
+            return false;
         }
 
         /// <summary>

@@ -327,6 +327,7 @@ namespace Framework.Core
             _appFlowCts = new CancellationTokenSource();
             _appFlow = new AppFlow(new AppFlowHooks
             {
+                BeforeLoginAsync = token => OnBeforeLoginAsync?.Invoke(token) ?? UniTask.CompletedTask,
                 RunLoginAsync = token =>
                     LoginFlow.RunAsync(_loginViewPrefab, systemRoot).AttachExternalCancellation(token),
                 BindIdentity = result =>
@@ -348,6 +349,13 @@ namespace Framework.Core
             });
             await _appFlow.RunAsync(_appFlowCts.Token);
         }
+
+        /// <summary>
+        /// 登录前的准入钩子：返回之前框架不恢复旧会话、不自动登录、也不打开登录界面，首次启动的隐私同意挂在这里。
+        /// 调用时热更程序集、配置库与资源都已就绪；登出回到登录前会再次调用，已满足条件时应立即返回。
+        /// 失败关闭：抛异常时不登录，框架稍后重新调用。赋值语义而非多播。
+        /// </summary>
+        public static Func<CancellationToken, UniTask> OnBeforeLoginAsync { get; set; }
 
         /// <summary>
         /// 登录后业务入口钩子（框架保留的唯一「业务接管」扩展点）。
