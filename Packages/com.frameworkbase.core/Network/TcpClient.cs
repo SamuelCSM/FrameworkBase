@@ -504,10 +504,13 @@ namespace Framework.Network
             return true;
         }
 
-        /// <summary>仅向上报告仍属于当前 Epoch 的传输故障，旧线程错误不得污染重连后的新连接。</summary>
+        /// <summary>
+        /// 仅向上报告仍属于当前 Epoch 的传输故障，旧线程错误不得污染重连后的新连接。
+        /// 连接已标记关闭时也不报告：<see cref="Disconnect"/> 先撤销状态再关 Socket，阻塞中的读写因此抛出的异常是主动断开的正常结果。
+        /// </summary>
         private void HandleTransportFailure(int epoch, string message)
         {
-            if (epoch != ConnectionEpoch) return;
+            if (!_isConnected || epoch != ConnectionEpoch) return;
             OnErrorWithEpoch?.Invoke(epoch, message);
             OnError?.Invoke(message);
         }

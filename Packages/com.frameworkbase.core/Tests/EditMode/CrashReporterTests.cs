@@ -234,7 +234,8 @@ namespace Framework.Tests
             backend.RecordManagedException(
                 new ManagedExceptionInfo(1700000000, "e", "s", LogType.Exception));
 
-            // 无 AppConfig / 空 CrashReportUrl：不上报，返回 false，保留本地文件。
+            // 空 CrashReportUrl：不上报，返回 false，保留本地文件。
+            UseUploadUrl(string.Empty);
             bool ok = backend.TryFlushPendingAsync().GetAwaiter().GetResult();
             Assert.IsFalse(ok);
             Assert.IsTrue(File.Exists(Path.Combine(dir, "crash_reports.jsonl")));
@@ -329,11 +330,11 @@ namespace Framework.Tests
         private const string LocalFileName = "crash_reports.jsonl";
         private const string SnapshotFileName = LocalFileName + ".uploading";
 
-        /// <summary>注入一个非空 CrashReportUrl，让上报路径真正跑起来（默认工程配置里它是空的）。</summary>
-        private static void UseUploadUrl()
+        /// <summary>注入上报地址。用例不能依赖所在工程的 AppConfig：地址填没填由各工程决定，填了还会真的发出去。</summary>
+        private static void UseUploadUrl(string url = "https://crash.invalid/report")
         {
             AppConfigAsset config = ScriptableObject.CreateInstance<AppConfigAsset>();
-            config.CrashReportUrl = "https://crash.invalid/report";
+            config.CrashReportUrl = url;
             typeof(AppConfig)
                 .GetField("_cached", BindingFlags.Static | BindingFlags.NonPublic)
                 ?.SetValue(null, config);

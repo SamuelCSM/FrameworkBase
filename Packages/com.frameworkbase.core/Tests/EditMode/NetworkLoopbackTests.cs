@@ -113,6 +113,27 @@ namespace Framework.Tests
             Assert.IsFalse(probe.Client.IsConnected);
         }
 
+        /// <summary>
+        /// 主动断开会让阻塞中的读取抛异常，那不是网络故障。异常类型随时机变化，所以反复多次；
+        /// Disconnect 返回前已等后台线程退出，返回后没有报错即可下结论。
+        /// </summary>
+        [Test]
+        public void 主动断开_不报告网络错误()
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                using var server = new LoopbackTcpServer();
+                using var probe = new ClientProbe();
+                Connect(probe, Host, server.Port);
+                Assert.IsTrue(server.ClientReady.Wait(WaitMs));
+
+                probe.Client.Disconnect();
+
+                Assert.IsTrue(probe.Disconnected.IsSet, "主动断开必须触发 OnDisconnected");
+                Assert.IsFalse(probe.Errored.IsSet, "主动断开不是网络错误：" + probe.LastError);
+            }
+        }
+
         [Test]
         public void 客户端检测断开并重连_世代递增()
         {
