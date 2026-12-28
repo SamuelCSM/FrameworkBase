@@ -8,7 +8,7 @@ using UnityEngine.TestTools;
 
 namespace Framework.Tests
 {
-    /// <summary>随包配置库首次安装单测：复制成功但打不开的库不得报告就绪，也不得留在持久化目录。</summary>
+    /// <summary>随包配置库安装单测：打不开的库不得报告就绪；换了安装包要更新，同一个安装包不得覆盖热更装上的库。</summary>
     public sealed class ConfigDatabaseReadyTests
     {
         private string _root;
@@ -49,6 +49,77 @@ namespace Framework.Tests
 
             Assert.IsTrue(Install());
             Assert.IsTrue(File.Exists(_installedPath));
+        }
+
+        [Test]
+        public void 表结构不变但内容更换的新安装包会更新配置库()
+        {
+            WriteDatabase(_packagedPath, 1);
+            Install();
+            WriteDatabase(_packagedPath, 2);
+
+            Assert.IsTrue(Install());
+            Assert.AreEqual(2, ReadValue());
+        }
+
+        [Test]
+        public void 没有基线记录的旧库与安装包不同时更新()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_installedPath));
+            WriteDatabase(_installedPath, 1);
+            WriteDatabase(_packagedPath, 2);
+            // 安卓包内文件没有可靠时间，更新不能依赖文件新旧
+            File.SetLastWriteTimeUtc(_packagedPath, DateTime.UtcNow.AddDays(-1));
+
+            Assert.IsTrue(Install());
+            Assert.AreEqual(2, ReadValue());
+        }
+
+        [Test]
+        public void 同一个安装包再次启动时保留热更装上的库()
+        {
+            WriteDatabase(_packagedPath, 1);
+            Install();
+            WriteDatabase(_installedPath, 9);
+
+            Assert.IsTrue(Install());
+            Assert.AreEqual(9, ReadValue());
+        }
+
+        [Test]
+        public void 更新时清掉属于旧安装包的热更备份()
+        {
+            WriteDatabase(_packagedPath, 1);
+            Install();
+            File.Copy(_installedPath, _installedPath + ConfigDatabaseInstaller.BackupSuffix);
+            WriteDatabase(_packagedPath, 2);
+            Install();
+
+            _manager.RestoreLastConfirmedDatabaseIfAny();
+            Assert.AreEqual(2, ReadValue());
+        }
+
+        [TestCase("old", "new", "old", false, ExpectedResult = true)]
+        [TestCase("", "new", "old", false, ExpectedResult = true)]
+        [TestCase("new", "new", "hot", false, ExpectedResult = false)]
+        [TestCase("old", "new", "hot", true, ExpectedResult = false)]
+        [TestCase("", "new", "new", false, ExpectedResult = false)]
+        public bool 换包时是否更换配置库(string recorded, string packaged, string current, bool hotUpdateIsNewer)
+            => PackagedConfigBaseline.ShouldReplace(recorded, packaged, current, hotUpdateIsNewer);
+
+        private static void WriteDatabase(string path, int value)
+        {
+            File.Delete(path);
+            using (var db = new SQLiteHelper(path))
+            {
+                db.Execute("CREATE TABLE sample (Id INTEGER PRIMARY KEY)");
+                db.Execute("INSERT INTO sample (Id) VALUES (" + value + ")");
+            }
+        }
+
+        private int ReadValue()
+        {
+            using (var db = new SQLiteHelper(_installedPath)) return db.ExecuteScalar<int>("SELECT Id FROM sample");
         }
 
         // 随包路径以绝对路径传入，Path.Combine 会忽略 StreamingAssets 前缀；编辑器下复制同步完成，可直接取结果

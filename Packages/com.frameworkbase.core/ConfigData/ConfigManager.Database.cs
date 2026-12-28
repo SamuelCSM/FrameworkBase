@@ -165,6 +165,7 @@ namespace Framework
 
                 if (copied)
                 {
+                    PackagedConfigBaseline.Record(dbPath, PackagedConfigBaseline.Fingerprint(dbPath));
                     GameLog.Log($"[ConfigManager] Installed packaged database: {sourcePaths[i]} -> {dbPath}");
                     // 首包配置首次安装后，刷新已显示的 TextMeshProEx。
                     Language.Refresh();
@@ -411,6 +412,7 @@ namespace Framework
             {
                 DeleteFileQuietly(ShardDbPath(shardFileName));
                 DeleteFileQuietly(InstallerFor(shardFileName).BackupPath);
+                DeleteFileQuietly(PackagedConfigBaseline.RecordPath(ShardDbPath(shardFileName)));
             }
 
             GameLog.Warning("[ConfigManager] 配置数据库已回退出厂基线（全部片的持久化库与备份已清除）。");
@@ -468,7 +470,7 @@ namespace Framework
         }
 
         /// <summary>
-        /// 当持久化数据库结构落后于首包数据库时，自动用首包数据库刷新本地库（按片路径操作）。
+        /// 当持久化数据库结构落后于首包数据库，或安装包已更换时，自动用首包数据库刷新本地库（按片路径操作）。
         /// </summary>
         private async UniTask<DatabaseRefreshResult> TryRefreshExistingDatabaseFromPackagedAsync(
             string targetDbPath, string[] sourcePaths)
@@ -479,6 +481,7 @@ namespace Framework
                 return result;
             }
 
+            bool hotUpdateIsNewer = await HasHotUpdateNewerThanPackagedAsync();
             for (int i = 0; i < sourcePaths.Length; i++)
             {
                 if (string.IsNullOrEmpty(sourcePaths[i]))
@@ -499,7 +502,7 @@ namespace Framework
                 try
                 {
                     File.WriteAllBytes(tempSourcePath, sourceBytes);
-                    bool installed = TryInstallPackagedDatabaseIfRefreshNeeded(targetDbPath, tempSourcePath, $"StreamingAssets:{sourcePaths[i]}", ref result);
+                    bool installed = TryInstallPackagedDatabaseIfRefreshNeeded(targetDbPath, tempSourcePath, $"StreamingAssets:{sourcePaths[i]}", hotUpdateIsNewer, ref result);
                     if (installed || !result.IncompatibleDetected)
                     {
                         return result;
@@ -515,7 +518,7 @@ namespace Framework
                     continue;
                 }
 
-                bool installed = TryInstallPackagedDatabaseIfRefreshNeeded(targetDbPath, sourcePath, $"StreamingAssets:{sourcePaths[i]}", ref result);
+                bool installed = TryInstallPackagedDatabaseIfRefreshNeeded(targetDbPath, sourcePath, $"StreamingAssets:{sourcePaths[i]}", hotUpdateIsNewer, ref result);
                 if (installed || !result.IncompatibleDetected)
                 {
                     return result;
@@ -546,24 +549,26 @@ namespace Framework
 #endif
 
         /// <summary>
-        /// 如果持久化数据库缺少首包数据库已有结构，或首包内容基线更新，则安装首包数据库（按片路径操作）。
+        /// 如果持久化数据库缺少首包数据库已有结构，或安装包已换成内容不同的一份，则安装首包数据库（按片路径操作）。
         /// </summary>
-        private bool TryInstallPackagedDatabaseIfRefreshNeeded(string targetDbPath, string packagedDbPath, string sourceName, ref DatabaseRefreshResult result)
+        private bool TryInstallPackagedDatabaseIfRefreshNeeded(string targetDbPath, string packagedDbPath, string sourceName, bool hotUpdateIsNewer, ref DatabaseRefreshResult result)
         {
             if (!ValidateDatabaseFile(packagedDbPath))
             {
                 return false;
             }
 
-            bool currentDatabaseValid = ValidateDatabaseFile(targetDbPath);
-            if (currentDatabaseValid
-                && IsDatabaseCompatibleWithPackaged(targetDbPath, packagedDbPath)
-                && !ShouldRefreshFromNewerPackagedBaseline(targetDbPath, packagedDbPath))
+            string packaged = PackagedConfigBaseline.Fingerprint(packagedDbPath);
+            bool usable = ValidateDatabaseFile(targetDbPath) && IsDatabaseCompatibleWithPackaged(targetDbPath, packagedDbPath);
+            if (usable && !PackagedConfigBaseline.ShouldReplace(
+                    PackagedConfigBaseline.ReadRecorded(targetDbPath), packaged,
+                    PackagedConfigBaseline.Fingerprint(targetDbPath), hotUpdateIsNewer))
             {
+                PackagedConfigBaseline.Record(targetDbPath, packaged);
                 return false;
             }
 
-            if (!currentDatabaseValid || !IsDatabaseCompatibleWithPackaged(targetDbPath, packagedDbPath))
+            if (!usable)
             {
                 result.IncompatibleDetected = true;
                 GameLog.Warning($"[ConfigManager] Existing database schema is older than packaged baseline. Reinstalling from {sourceName}.");
@@ -571,7 +576,7 @@ namespace Framework
             else
             {
                 result.PackagedBaselineUpdated = true;
-                GameLog.Warning($"[ConfigManager] Packaged database baseline is newer than persistent database. Reinstalling from {sourceName}.");
+                GameLog.Log($"[ConfigManager] 安装包里的配置库已更换，重新安装：{sourceName}");
             }
 
             try
@@ -579,6 +584,13 @@ namespace Framework
                 EnsureDatabaseDirectory(targetDbPath);
                 File.Copy(packagedDbPath, targetDbPath, overwrite: true);
                 result.Refreshed = ValidateDatabaseFile(targetDbPath);
+                if (result.Refreshed)
+                {
+                    // 未确认热更留下的备份属于旧安装包，留着会在稍后的回滚里盖掉刚装的库
+                    DeleteFileQuietly(targetDbPath + ConfigDatabaseInstaller.BackupSuffix);
+                    // 最后才记录：中途被杀时记录仍是旧的，下次启动会重装
+                    PackagedConfigBaseline.Record(targetDbPath, packaged);
+                }
                 return result.Refreshed;
             }
             catch (Exception ex)
@@ -589,67 +601,18 @@ namespace Framework
         }
 
         /// <summary>
-        /// 判断首包数据库文件是否比当前持久化数据库更新，且本地没有安装更高资源版本的热更库。
+        /// 持久化的资源版本是否高于安装包，是则本地配置库来自热更，安装包里的反而更旧。换了 AppVersion 后旧热更一律作废。
         /// </summary>
-        private bool ShouldRefreshFromNewerPackagedBaseline(string targetDbPath, string packagedDbPath)
+        private async UniTask<bool> HasHotUpdateNewerThanPackagedAsync()
         {
-#if UNITY_ANDROID && !UNITY_EDITOR
-            // Android 包内 StreamingAssets 没有可靠文件时间戳，保留结构兼容刷新和 Addressables 热更刷新。
-            return false;
-#else
-            if (string.IsNullOrEmpty(packagedDbPath)
-                || !File.Exists(packagedDbPath)
-                || !File.Exists(targetDbPath))
-            {
+            HotUpdate.UpdateInfo persistent = TryReadVersionInfo(Path.Combine(Application.persistentDataPath, "version.json"));
+            if (persistent == null || !string.Equals(persistent.AppVersion, Application.version, StringComparison.Ordinal))
                 return false;
-            }
 
-            DateTime packagedWriteTimeUtc = File.GetLastWriteTimeUtc(packagedDbPath);
-            DateTime currentWriteTimeUtc = File.GetLastWriteTimeUtc(targetDbPath);
-            if (packagedWriteTimeUtc <= currentWriteTimeUtc)
-            {
-                return false;
-            }
-
-            if (HasInstalledResourceVersionNewerThanPackaged())
-            {
-                GameLog.Log("[ConfigManager] Persistent database belongs to a newer resource hot-update; keep current database.");
-                return false;
-            }
-
-            return true;
-#endif
+            return persistent.ResourceVersion > await HotUpdate.VersionManager.GetPackagedResourceVersionAsync();
         }
 
-        /// <summary>
-        /// 判断持久化版本号是否高于首包版本号，用于避免首包基线覆盖已热更配置库。
-        /// </summary>
-        private bool HasInstalledResourceVersionNewerThanPackaged()
-        {
-            HotUpdate.UpdateInfo persistentVersion = TryReadVersionInfo(Path.Combine(Application.persistentDataPath, "version.json"));
-            HotUpdate.UpdateInfo packagedVersion = TryReadVersionInfo(Path.Combine(Application.streamingAssetsPath, "version.json"));
-
-            if (persistentVersion == null || packagedVersion == null)
-            {
-                return false;
-            }
-
-            if (!string.Equals(persistentVersion.AppVersion, Application.version, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            if (!string.Equals(packagedVersion.AppVersion, Application.version, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            return persistentVersion.ResourceVersion > packagedVersion.ResourceVersion;
-        }
-
-        /// <summary>
-        /// 安静读取版本文件；读取失败时返回 null，让调用方按保守策略继续判断。
-        /// </summary>
+        /// <summary>安静读取持久化版本文件；没有或读取失败时返回 null。</summary>
         private HotUpdate.UpdateInfo TryReadVersionInfo(string versionPath)
         {
             if (string.IsNullOrEmpty(versionPath) || !FileStorages.Shared.FileExists(versionPath))

@@ -24,8 +24,11 @@ namespace Framework
         private readonly Action<string> _log;
         private readonly Action<string> _logError;
 
+        /// <summary>备份文件在正式库文件名后追加的后缀。</summary>
+        internal const string BackupSuffix = ".bak";
+
         /// <summary>正式库旁的备份文件路径（{db}.bak）。</summary>
-        public string BackupPath => _dbPath + ".bak";
+        public string BackupPath => _dbPath + BackupSuffix;
 
         /// <summary>安装用临时文件路径（{db}.tmp）。</summary>
         public string TempPath => _dbPath + ".tmp";
