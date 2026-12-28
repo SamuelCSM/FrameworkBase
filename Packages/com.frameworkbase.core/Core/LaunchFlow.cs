@@ -64,14 +64,14 @@ namespace Framework.Core
         {
             while (true)
             {
-                LaunchFlowOutcome outcome = await RunStepsAsync(loading, cancellationToken);
+                (LaunchFlowOutcome outcome, LaunchFailureKind failure) = await RunStepsAsync(loading, cancellationToken);
                 if (outcome != LaunchFlowOutcome.Failed)
                     return outcome;
 
                 // 显示错误面板，等待玩家点击重试
                 var tcs = new UniTaskCompletionSource();
                 loading.ShowError(
-                    Language.GetOrDefault("#1_launch_network_error", "网络连接失败，请检查网络后重试"),
+                    LaunchFailureText.Get(failure),
                     onRetry: () => tcs.TrySetResult()
                 );
                 await tcs.Task;
@@ -83,8 +83,12 @@ namespace Framework.Core
 
         // ── 9 步启动序列 ──────────────────────────────────────────────────────
 
-        private static async UniTask<LaunchFlowOutcome> RunStepsAsync(LoadingWindow loading, CancellationToken cancellationToken = default)
+        /// <summary>执行一遍全部步骤。Failure 仅在 Outcome 为 Failed 时有意义，决定错误面板给玩家的提示。</summary>
+        private static async UniTask<(LaunchFlowOutcome Outcome, LaunchFailureKind Failure)> RunStepsAsync(
+            LoadingWindow loading, CancellationToken cancellationToken = default)
         {
+            // 配置库未就绪不会当场中止（纯框架壳可以没有配置库），但其后的异常要据此归因到本地数据。
+            bool configReady = true;
             GameLog.Log("[LaunchFlow] ========== 游戏启动流程开始 ==========");
             var runMetric = LaunchTelemetryHelper.BeginRunMetric();
 
@@ -199,7 +203,7 @@ namespace Framework.Core
                     if (serverVersion == null)
                     {
                         if (!AllowLaunchWhenUpdateCheckFails())
-                            throw new InvalidOperationException("更新清单获取、验签或安全准入失败，当前环境禁止使用本地版本继续启动。");
+                            throw new UpdateCheckFailedException("更新清单获取、验签或安全准入失败，当前环境禁止使用本地版本继续启动。");
                         GameLog.Warning("[LaunchFlow] Step 3  获取服务器版本失败，配置允许降级为本地版本启动。");
                     }
                     else
@@ -237,7 +241,7 @@ namespace Framework.Core
                 {
                     LaunchTelemetryHelper.EndPhaseMetric(fullUpdateGate, true, "full_update_required=true");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, true, TelemetryErrorCodes.Launch.FullUpdateGateBlocked);
-                    return LaunchFlowOutcome.BlockedOnForceUpdate;
+                    return (LaunchFlowOutcome.BlockedOnForceUpdate, default);
                 }
                 LaunchTelemetryHelper.EndPhaseMetric(fullUpdateGate, true, "full_update_required=false");
 
@@ -267,7 +271,7 @@ namespace Framework.Core
                         // 快照或落盘失败即失败关闭：没有回滚能力就不允许开始安装。
                         GameLog.Error("[LaunchFlow] Step 4  内容发行事务开启失败，中止本次更新");
                         LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, TelemetryErrorCodes.Launch.CatalogUpdateFailed);
-                        return LaunchFlowOutcome.Failed;
+                        return (LaunchFlowOutcome.Failed, LaunchFailureKind.LocalData);
                     }
                 }
 
@@ -292,7 +296,7 @@ namespace Framework.Core
                     LaunchTelemetryHelper.EndPhaseMetric(step4, false,
                         $"{resourceUpdateResult.ErrorCode}:{resourceUpdateResult.Message}");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, failureCode);
-                    return LaunchFlowOutcome.Failed;
+                    return (LaunchFlowOutcome.Failed, LaunchFailureKind.Network);
                 }
 
                 // 资源热更成功后写回 ResourceVersion，避免下次启动重复检查/下载。
@@ -308,13 +312,13 @@ namespace Framework.Core
                     AbortPendingContent("code_download_failed");
                     LaunchTelemetryHelper.EndPhaseMetric(step5, false, "download_failed");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, TelemetryErrorCodes.Launch.CodeDownloadFailed);
-                    return LaunchFlowOutcome.Failed;
+                    return (LaunchFlowOutcome.Failed, LaunchFailureKind.Network);
                 }
                 LaunchTelemetryHelper.EndPhaseMetric(step5, true, codeUpdated ? "code_updated=true" : "code_updated=false");
 
                 // ── Step 6: 整包更新检测 ──────────────────────────
                 var step6b = LaunchTelemetryHelper.BeginPhaseMetric(runMetric, LaunchPhase.ConfigPrepare, "step06b_config_prepare");
-                bool configReady = await LaunchFlowUpdateExecutor.ExecuteConfigPrepareAsync(loading);
+                configReady = await LaunchFlowUpdateExecutor.ExecuteConfigPrepareAsync(loading);
                 LaunchTelemetryHelper.EndPhaseMetric(step6b, true, $"config_ready={configReady}");
 
                 // ── Step 6c: 应用热更配置数据库 ───────────────────
@@ -330,7 +334,7 @@ namespace Framework.Core
                     AbortPendingContent("config_apply_failed");
                     LaunchTelemetryHelper.EndPhaseMetric(step6c, false, configApplyResult.Message);
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, TelemetryErrorCodes.Launch.ConfigApplyFailed);
-                    return LaunchFlowOutcome.Failed;
+                    return (LaunchFlowOutcome.Failed, LaunchFailureClassifier.FromConfigInstall(configApplyResult.Status));
                 }
                 if (configApplyResult.Applied)
                     LaunchTelemetryHelper.EndPhaseMetric(step6c, true, $"resource_updated=true,config_updated={configApplyResult.Updated}");
@@ -357,7 +361,7 @@ namespace Framework.Core
                     await loading.HideAsync();
                     GameLog.Log("[LaunchFlow] ========== 启动流程完成（纯框架模式）==========");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, true, TelemetryErrorCodes.Launch.Ok);
-                    return LaunchFlowOutcome.ReadyForLogin;
+                    return (LaunchFlowOutcome.ReadyForLogin, default);
                 }
 
                 // ── Step 7: 加载 AOT 元数据（须在热更 DLL 之前）────
@@ -370,7 +374,7 @@ namespace Framework.Core
                     LaunchTelemetryHelper.EndPhaseMetric(step7, false, "metadata_load_failed");
                     AbortPendingContent("metadata_load_failed");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, TelemetryErrorCodes.Launch.MetadataLoadFailed);
-                    return LaunchFlowOutcome.Failed;
+                    return (LaunchFlowOutcome.Failed, LaunchFailureKind.LocalData);
                 }
                 GameLog.Log("[LaunchFlow] Step 7  AOT 元数据加载完成");
                 LaunchTelemetryHelper.EndPhaseMetric(step7, true);
@@ -385,7 +389,7 @@ namespace Framework.Core
                     LaunchTelemetryHelper.EndPhaseMetric(step8, false, "assembly_load_failed");
                     AbortPendingContent("assembly_load_failed");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, TelemetryErrorCodes.Launch.HotUpdateAssemblyLoadFailed);
-                    return LaunchFlowOutcome.Failed;
+                    return (LaunchFlowOutcome.Failed, LaunchFailureKind.LocalData);
                 }
                 GameLog.Log("[LaunchFlow] Step 8  HybridCLR 热更程序集加载完成");
                 LaunchTelemetryHelper.EndPhaseMetric(step8, true);
@@ -398,7 +402,7 @@ namespace Framework.Core
                 {
                     AbortPendingContent("hotfix_start_returned_false");
                     LaunchTelemetryHelper.EndPhaseMetric(step9, false, "hotfix_start_failed");
-                    return LaunchFlowOutcome.Failed;
+                    return (LaunchFlowOutcome.Failed, LaunchFailureKind.Startup);
                 }
                 // ── 统一启动确认点：只有走到这里，本次发行的全部内容才被承认 ──────
                 // 崩溃原子性：四类内容分属四个独立持久化文件，无法一次原子提交。BeginCommit 先落盘
@@ -426,14 +430,14 @@ namespace Framework.Core
                 await loading.HideAsync();
                 GameLog.Log("[LaunchFlow] ========== 启动流程完成 ==========");
                 LaunchTelemetryHelper.FinalizeRunMetric(runMetric, true, TelemetryErrorCodes.Launch.Ok);
-                return LaunchFlowOutcome.ReadyForLogin;
+                return (LaunchFlowOutcome.ReadyForLogin, default);
             }
             catch (Exception ex)
             {
                 AbortPendingContent($"unhandled_exception:{ex.Message}");
                 GameLog.Error($"[LaunchFlow] 启动流程异常: {ex.Message}\n{ex.StackTrace}");
                 LaunchTelemetryHelper.FinalizeRunMetric(runMetric, false, TelemetryErrorCodes.Launch.UnhandledException);
-                return LaunchFlowOutcome.Failed;
+                return (LaunchFlowOutcome.Failed, LaunchFailureClassifier.FromException(ex, configReady));
             }
             }
         }

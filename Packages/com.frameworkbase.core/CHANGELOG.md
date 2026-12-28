@@ -7,6 +7,9 @@
 
 ### 修复
 
+- **启动失败不再一律提示"网络连接失败"**：`LaunchFlow` 按 `LaunchFailureKind` 区分网络、本地数据与其他启动失败，
+  分别取 `#1_launch_network_error` / `#1_launch_local_data_error` / `#1_launch_startup_error`（后两个缺配表行时用内联中文）。
+  随包配置库复制后须能打开才算就绪，此前 SQLite 原生库缺失时仍报告"已就绪"。
 - **Addressables 登记不再留下空分组**：资源已登记在与目录不同名的分组时（使用方把一个目录拆成多个分组），自动登记与
   `Register Assets (Sync)` 会先按目录名建组再查条目，留下空分组并改写 Settings，重新导入还会顺带改写同名分组的路径。
   两处共用 `AddrHelper.RegisterOrFixEntry`：先查条目，只有新登记才取得或创建分组。

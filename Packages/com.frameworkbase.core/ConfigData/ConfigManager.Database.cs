@@ -156,6 +156,13 @@ namespace Framework
 
                 string sourcePath = PathUtil.GetStreamingAssetsPath(sourcePaths[i]);
                 bool copied = await TryCopyStreamingDatabaseAsync(sourcePath, dbPath);
+                // 文件落盘不等于可用：随包库损坏或 SQLite 原生库缺失时同样能复制成功，必须真正打开过才算就绪。
+                if (copied && !ValidateDatabaseFile(dbPath))
+                {
+                    DeleteFileQuietly(dbPath);
+                    continue;
+                }
+
                 if (copied)
                 {
                     GameLog.Log($"[ConfigManager] Installed packaged database: {sourcePaths[i]} -> {dbPath}");
