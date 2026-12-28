@@ -5,8 +5,16 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **启动加载页常驻为过场遮罩**（ADR-020）：新增 `GameEntry.Cover`（`ScreenCover.Hold` / `Reveal`），从启动一直盖到业务入口完成，
+  登出时重新盖上；业务切换场景时自行持有。`LoadingWindow.HideAsync`（淡出并销毁）移除，改为 `CompleteLaunch` 与 `Show` / `Hide`。
+  `OnBeforeLoginAsync` 中打开界面的业务须在界面打开后用 `Reveal` 掀开遮罩。
+
 ### 修复
 
+- **自动访客登录失败不再停在空画面反复重试**：失败时在加载画面上说明原因（连不上服务器 / 登录失败），玩家点重试后再登录。
+  新增文案 `#1_login_server_unreachable`、`#1_login_returning`（缺配表行时用内联中文）。
 - **启动失败不再一律提示"网络连接失败"**：`LaunchFlow` 按 `LaunchFailureKind` 区分网络、本地数据与其他启动失败，
   分别取 `#1_launch_network_error` / `#1_launch_local_data_error` / `#1_launch_startup_error`（后两个缺配表行时用内联中文）。
   随包配置库复制后须能打开才算就绪，此前 SQLite 原生库缺失时仍报告"已就绪"。

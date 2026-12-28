@@ -15,7 +15,7 @@ namespace Framework.UI
     /// 设计原则：
     ///   • 不依赖 UIManager / Addressables（在 Step 2 之前就需要显示）
     ///   • 所有 UI 操作通过 UIExtensions 扩展方法调用，零 null 检查噪音
-    ///   • 所有更新方法均为同步，HideAsync 是唯一异步方法
+    ///   • 启动完成后不销毁，作为 ScreenCover 的画面在登录与切换场景时复用
     ///
     /// 典型调用顺序（对应 GameEntry 9 步流程）：
     ///   var loading = new LoadingWindow(view);
@@ -23,13 +23,19 @@ namespace Framework.UI
     ///   loading.ShowDownload(totalBytes);
     ///   loading.UpdateDownloadProgress(progress, downloaded, total);
     ///   loading.HideDownload();
-    ///   await loading.HideAsync();
+    ///   loading.CompleteLaunch();
     /// </summary>
-    public class LoadingWindow
+    public class LoadingWindow : IScreenCoverSurface
     {
         private readonly LoadingView _view;
 
-        private const float FadeDuration = 0.4f;
+        private const float FadeDuration = 0.3f;
+
+        /// <summary>场景刚就绪的那一帧往往很长，限制单帧步进，否则淡出会一帧跳完。</summary>
+        private const float MaxFadeStep = 0.05f;
+
+        /// <summary>每次显示或隐藏加一，正在进行的淡出据此发现自己已作废。</summary>
+        private int _fade;
 
         public LoadingWindow(LoadingView view)
         {
@@ -107,6 +113,14 @@ namespace Framework.UI
             _view.errorPanel.SetVisible(true);
         }
 
+        /// <summary>显示错误面板，直到玩家点击重试。</summary>
+        public async UniTask WaitForRetryAsync(string message, CancellationToken cancellationToken = default)
+        {
+            var retry = new UniTaskCompletionSource();
+            ShowError(message, () => retry.TrySetResult());
+            await retry.Task.AttachExternalCancellation(cancellationToken);
+        }
+
         /// <summary>隐藏错误面板</summary>
         public void HideError()
             => _view?.errorPanel.SetVisible(false);
@@ -127,34 +141,52 @@ namespace Framework.UI
             _view.forceUpdatePanel.SetVisible(true);
         }
 
-        // ── 淡出并销毁 ───────────────────────────────────────────────────────
+        // ── 过场遮罩 ──────────────────────────────────────────────────────
         /// <summary>
-        /// 流程完成后调用：进度推到 100% → 短暂停顿 → 淡出 → 销毁 GameObject。
-        /// LoadingWindow 在整个生命周期内只会使用一次，淡出后不再需要，
-        /// 销毁可释放背景图、Logo 等资产的内存引用。
+        /// 启动流程完成：画面留着，由持有者决定何时淡出。之后的登录与切换没有可报告的进度，收起进度条，免得停在某个数字像卡住。
         /// </summary>
-        public async UniTask HideAsync(CancellationToken ct = default)
+        public void CompleteLaunch()
         {
-            SetProgress(1f);
-            SetStatus("启动完成");
+            if (_view == null) return;
+            _view.progressBar.SetVisible(false);
+            _view.progressText.SetVisible(false);
+        }
 
-            await UniTask.Delay(300, cancellationToken: ct);
+        /// <inheritdoc/>
+        public void Show(string status)
+        {
+            _fade++;
+            if (_view == null) return;
+            if (!string.IsNullOrEmpty(status)) SetStatus(status);
+            _view.canvasGroup.SetAlpha(1f);
+            if (_view.canvasGroup != null) _view.canvasGroup.blocksRaycasts = true;
+            _view.gameObject.SetVisible(true);
+        }
 
-            if (_view?.canvasGroup != null)
+        /// <inheritdoc/>
+        public void Hide()
+        {
+            if (_view == null) return;
+            HideError();
+            if (_view.canvasGroup != null) _view.canvasGroup.blocksRaycasts = false;
+            FadeOutAsync(++_fade).Forget();
+        }
+
+        /// <summary>
+        /// 淡出后停用。途中再次显示会使本次淡出作废；用不受时间缩放影响的时钟，暂停中的对局也能正常过场。
+        /// </summary>
+        private async UniTaskVoid FadeOutAsync(int fade)
+        {
+            float elapsed = 0f;
+            while (elapsed < FadeDuration)
             {
-                float elapsed = 0f;
-                while (elapsed < FadeDuration)
-                {
-                    if (ct.IsCancellationRequested) break;
-                    elapsed += Time.deltaTime;
-                    _view.canvasGroup.SetAlpha(1f - Mathf.Clamp01(elapsed / FadeDuration));
-                    await UniTask.Yield(ct);
-                }
+                await UniTask.Yield();
+                if (fade != _fade || _view == null) return;
+                elapsed += Mathf.Min(Time.unscaledDeltaTime, MaxFadeStep);
+                _view.canvasGroup.SetAlpha(1f - Mathf.Clamp01(elapsed / FadeDuration));
             }
 
-            // 淡出完成后直接销毁，释放内存；启动流程只走一次，不需要复用
-            if (_view != null)
-                UnityEngine.Object.Destroy(_view.gameObject);
+            _view.gameObject.SetVisible(false);
         }
     }
 }

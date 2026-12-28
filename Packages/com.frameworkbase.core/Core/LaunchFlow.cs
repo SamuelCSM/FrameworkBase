@@ -68,15 +68,7 @@ namespace Framework.Core
                 if (outcome != LaunchFlowOutcome.Failed)
                     return outcome;
 
-                // 显示错误面板，等待玩家点击重试
-                var tcs = new UniTaskCompletionSource();
-                loading.ShowError(
-                    LaunchFailureText.Get(failure),
-                    onRetry: () => tcs.TrySetResult()
-                );
-                await tcs.Task;
-
-                loading.HideError();
+                await loading.WaitForRetryAsync(LaunchFailureText.Get(failure), cancellationToken);
                 loading.SetProgress(0f);
             }
         }
@@ -358,7 +350,7 @@ namespace Framework.Core
                         resourceUpdateResult.ResourceUpdated,
                         codeUpdated: false);
                     GameEntry.HotUpdate.ContentRelease.EndCommit();
-                    await loading.HideAsync();
+                    loading.CompleteLaunch();
                     GameLog.Log("[LaunchFlow] ========== 启动流程完成（纯框架模式）==========");
                     LaunchTelemetryHelper.FinalizeRunMetric(runMetric, true, TelemetryErrorCodes.Launch.Ok);
                     return (LaunchFlowOutcome.ReadyForLogin, default);
@@ -394,7 +386,7 @@ namespace Framework.Core
                 GameLog.Log("[LaunchFlow] Step 8  HybridCLR 热更程序集加载完成");
                 LaunchTelemetryHelper.EndPhaseMetric(step8, true);
 
-                // ── Step 9: 启动热更逻辑，淡出 Loading ───────────
+                // ── Step 9: 启动热更逻辑 ───────────
                 var step9 = LaunchTelemetryHelper.BeginPhaseMetric(runMetric, LaunchPhase.HotfixStart, "step09_hotfix_start");
                 loading.SetStatus(Language.GetOrDefault("#1_launch_entering_game", "正在进入游戏..."));
                 loading.SetProgress(0.95f);
@@ -427,7 +419,7 @@ namespace Framework.Core
                 GameLog.Log("[LaunchFlow] Step 9  游戏逻辑启动完成");
                 LaunchTelemetryHelper.EndPhaseMetric(step9, true);
 
-                await loading.HideAsync();
+                loading.CompleteLaunch();
                 GameLog.Log("[LaunchFlow] ========== 启动流程完成 ==========");
                 LaunchTelemetryHelper.FinalizeRunMetric(runMetric, true, TelemetryErrorCodes.Launch.Ok);
                 return (LaunchFlowOutcome.ReadyForLogin, default);
