@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Framework.Editor;
 using NUnit.Framework;
@@ -11,7 +12,7 @@ using UnityEditor.AddressableAssets.Settings.GroupSchemas;
 namespace Framework.Tests
 {
     /// <summary>
-    /// Addressables 分组建组与资源登记单测：在临时目录建一份独立的持久化 Settings，工程默认 Settings 每个用例后还原。
+    /// Addressables 分组建组与资源登记单测：在临时目录建一份独立的持久化 Settings，工程默认 Settings 在用例期间不落盘。
     /// 分组路径的断言以磁盘上的 schema 资产为准——内存值正确但没落盘时，编辑器重启或 batchmode 退出后就会丢失。
     /// </summary>
     public class AddressablesGroupSetupTests
@@ -27,11 +28,12 @@ namespace Framework.Tests
         private AddressableAssetSettings _settings;
 
         // 工程默认 Settings 的资产后处理器会把工程内新导入的任何分组资产收进自己的分组列表，
-        // 临时分组因此会被写进工程 Settings。SetUp 记下其分组列表与文件原文，TearDown 原样还原。
+        // 临时分组因此会进入工程 Settings 的内存状态。用例期间由 ProjectSettingsSaveBlocker 拦住它的落盘，
+        // TearDown 只需还原内存；磁盘文件始终不变，不需要事后写回。
         private AddressableAssetSettings _projectSettings;
         private List<AddressableAssetGroup> _projectGroups;
         private string _projectSettingsPath;
-        private byte[] _projectSettingsBytes;
+        private string _projectSettingsText;
         private bool _createdResourcesRoot;
 
         [SetUp]
@@ -46,7 +48,8 @@ namespace Framework.Tests
             {
                 _projectGroups = new List<AddressableAssetGroup>(_projectSettings.groups);
                 _projectSettingsPath = AssetDatabase.GetAssetPath(_projectSettings);
-                _projectSettingsBytes = File.ReadAllBytes(_projectSettingsPath);
+                _projectSettingsText = File.ReadAllText(_projectSettingsPath);
+                ProjectSettingsSaveBlocker.BlockedPath = _projectSettingsPath;
             }
 
             _settings = AddressableAssetSettings.Create(TempRoot, "TestSettings", true, true);
@@ -56,16 +59,39 @@ namespace Framework.Tests
         [TearDown]
         public void TearDown()
         {
-            _settings = null;
-            AssetDatabase.DeleteAsset(TempRoot);
-            AssetDatabase.DeleteAsset(_createdResourcesRoot ? AddrHelper.Root : ManagedFolder);
+            try
+            {
+                _settings = null;
+                AssetDatabase.DeleteAsset(TempRoot);
+                AssetDatabase.DeleteAsset(_createdResourcesRoot ? AddrHelper.Root : ManagedFolder);
+                if (_projectSettings != null) RestoreProjectSettings();
+            }
+            finally
+            {
+                ProjectSettingsSaveBlocker.BlockedPath = null;
+                _projectSettings = null;
+            }
+        }
 
-            if (_projectSettings == null) return;
+        /// <summary>丢弃工程 Settings 在用例期间的内存改动。须在解除落盘拦截之前调用，否则脏状态会随下一次保存写盘。</summary>
+        private void RestoreProjectSettings()
+        {
             _projectSettings.groups.Clear();
             _projectSettings.groups.AddRange(_projectGroups);
-            File.WriteAllBytes(_projectSettingsPath, _projectSettingsBytes);
+            EditorUtility.ClearDirty(_projectSettings);
             AssetDatabase.ImportAsset(_projectSettingsPath, ImportAssetOptions.ForceUpdate);
-            _projectSettings = null;
+
+            Assert.IsFalse(EditorUtility.IsDirty(_projectSettings), "工程默认 Settings 仍有未保存的改动");
+            Assert.AreEqual(_projectSettingsText, File.ReadAllText(_projectSettingsPath), "用例改动了工程默认 Settings 文件");
+        }
+
+        /// <summary>用例期间把工程默认 Settings 从保存列表中剔除；未设置路径时不影响任何保存。</summary>
+        private sealed class ProjectSettingsSaveBlocker : AssetModificationProcessor
+        {
+            internal static string BlockedPath;
+
+            private static string[] OnWillSaveAssets(string[] paths) =>
+                BlockedPath == null ? paths : paths.Where(path => path != BlockedPath).ToArray();
         }
 
         [Test]
