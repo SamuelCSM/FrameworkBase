@@ -31,10 +31,16 @@ namespace Framework.Core
         /// <summary>失败类别，仅在 <see cref="Outcome"/> 为 Failed 时有意义，决定错误面板给玩家的提示。</summary>
         public readonly LaunchFailureKind Failure;
 
-        private LaunchAttempt(LaunchFlowOutcome outcome, LaunchFailureKind failure)
+        /// <summary>
+        /// 确认提交没有写完时，等待补完的那次启动；其余情况为 null。非 null 表示业务已完整启动、内容没有回滚，只需重做提交。
+        /// </summary>
+        public readonly LaunchRun UnfinishedCommit;
+
+        private LaunchAttempt(LaunchFlowOutcome outcome, LaunchFailureKind failure, LaunchRun unfinishedCommit = null)
         {
             Outcome = outcome;
             Failure = failure;
+            UnfinishedCommit = unfinishedCommit;
         }
 
         /// <summary>未失败的结束：可进入登录，或被强更闸门拦下。</summary>
@@ -42,5 +48,9 @@ namespace Framework.Core
 
         /// <summary>启动失败。调用前待确认内容必须已经回滚。</summary>
         public static LaunchAttempt Failed(LaunchFailureKind failure) => new LaunchAttempt(LaunchFlowOutcome.Failed, failure);
+
+        /// <summary>业务已启动，但确认提交没有写完。</summary>
+        public static LaunchAttempt CommitFailed(LaunchFailureKind failure, LaunchRun run) =>
+            new LaunchAttempt(LaunchFlowOutcome.Failed, failure, run);
     }
 }

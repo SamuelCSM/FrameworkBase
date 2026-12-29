@@ -53,13 +53,16 @@ namespace Framework.Core
             /// <summary>加载 AOT 元数据补充。</summary>
             MetadataLoad,
             /// <summary>启动 Hotfix 入口并交接业务逻辑。</summary>
-            HotfixStart
+            HotfixStart,
+            /// <summary>确认本次启动用到的全部内容（代码槽 / Catalog / 配置 / version.json）。</summary>
+            ContentCommit
         }
 
         /// <summary>
-        /// 执行完整启动流程（带重试循环）。
-        /// 失败时 LoadingWindow 显示重试面板，玩家点击重试后重新执行所有步骤。
+        /// 执行完整启动流程（带重试循环）。失败后能做什么取决于失败时进程处于哪个阶段（ADR-021）：
+        /// 热更代码还没装入，重新执行所有步骤；代码已装入，只能提示玩家重启；只差确认提交没写完，补完提交即可。
         /// </summary>
+        /// <returns>可进入登录，或停留在强更 / 重启面板；不会返回 <see cref="LaunchFlowOutcome.Failed"/>。</returns>
         public static UniTask<LaunchFlowOutcome> RunAsync(LoadingWindow loading, CancellationToken cancellationToken = default)
             => RunAsync(loading, PrepareContentAsync, cancellationToken);
 
@@ -74,18 +77,37 @@ namespace Framework.Core
             Func<LoadingWindow, LaunchRun, CancellationToken, UniTask<LaunchAttempt?>> prepareContent,
             CancellationToken cancellationToken)
         {
-            while (true)
+            LaunchAttempt attempt = await RunOnceAsync(loading, prepareContent, cancellationToken);
+            while (attempt.Outcome == LaunchFlowOutcome.Failed)
             {
-                LaunchAttempt attempt = await RunOnceAsync(loading, prepareContent, cancellationToken);
-                if (attempt.Outcome != LaunchFlowOutcome.Failed)
-                    return attempt.Outcome;
+                LaunchRun unfinishedCommit = attempt.UnfinishedCommit;
+                // 待确认内容已经回滚，而装入的代码换不掉，业务入口也可能只注册了一半：
+                // 继续在本进程里重试，要么被运行时拒绝，要么得到新代码配旧内容。
+                if (unfinishedCommit == null && GameEntry.HotUpdate?.AssemblyLoadStarted == true)
+                {
+                    GameLog.Error("[LaunchFlow] 热更代码已进入本进程，启动失败后只能重启游戏");
+                    loading.ShowError(LaunchFailureText.RestartRequired);
+                    return LaunchFlowOutcome.BlockedOnRestart;
+                }
 
                 await loading.WaitForRetryAsync(LaunchFailureText.Get(attempt.Failure), cancellationToken);
                 loading.SetProgress(0f);
+
+                if (unfinishedCommit != null)
+                {
+                    unfinishedCommit.Metric = LaunchTelemetryHelper.BeginRunMetric();
+                    attempt = CommitContent(loading, unfinishedCommit);
+                }
+                else
+                {
+                    attempt = await RunOnceAsync(loading, prepareContent, cancellationToken);
+                }
             }
+
+            return attempt.Outcome;
         }
 
-        /// <summary>执行一遍全部步骤，任何异常都转成失败结论并回滚未确认内容。</summary>
+        /// <summary>执行一遍全部步骤。确认提交之前的任何异常都转成失败结论并回滚未确认内容。</summary>
         private static async UniTask<LaunchAttempt> RunOnceAsync(
             LoadingWindow loading,
             Func<LoadingWindow, LaunchRun, CancellationToken, UniTask<LaunchAttempt?>> prepareContent,
@@ -129,10 +151,26 @@ namespace Framework.Core
             }
         }
 
-        /// <summary>确认全部内容并结束启动。</summary>
+        /// <summary>
+        /// 确认全部内容并结束启动。失败时不回滚：业务已经在用这份内容运行，提交可以原样重做；
+        /// 若玩家选择退出，下次启动按磁盘上有没有提交日志决定前滚或回滚，四类内容仍然一致。
+        /// </summary>
         private static LaunchAttempt CommitContent(LoadingWindow loading, LaunchRun run)
         {
-            LaunchContentTransaction.Commit(run);
+            var phase = LaunchTelemetryHelper.BeginPhaseMetric(run.Metric, LaunchPhase.ContentCommit, "step10_content_commit");
+            try
+            {
+                LaunchContentTransaction.Commit(run);
+            }
+            catch (Exception ex)
+            {
+                GameLog.Error($"[LaunchFlow] 确认提交没有写完，等待重试: {ex.Message}\n{ex.StackTrace}");
+                LaunchTelemetryHelper.EndPhaseMetric(phase, false, ex.Message);
+                LaunchTelemetryHelper.FinalizeRunMetric(run.Metric, false, TelemetryErrorCodes.Launch.ContentCommitFailed);
+                return LaunchAttempt.CommitFailed(LaunchFailureClassifier.FromException(ex, run.ConfigReady), run);
+            }
+
+            LaunchTelemetryHelper.EndPhaseMetric(phase, true);
             loading.CompleteLaunch();
             GameLog.Log("[LaunchFlow] ========== 启动流程完成 ==========");
             LaunchTelemetryHelper.FinalizeRunMetric(run.Metric, true, TelemetryErrorCodes.Launch.Ok);

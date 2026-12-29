@@ -48,6 +48,10 @@ namespace Framework.Core
     /// <summary>启动失败面板的文案。</summary>
     internal static class LaunchFailureText
     {
+        /// <summary>热更代码已进入本进程、无法原地重试时的提示，配合只有退出按钮的错误面板。</summary>
+        public static string RestartRequired =>
+            Language.GetOrDefault("#1_launch_restart_required", "游戏启动失败，请退出后重新打开游戏");
+
         /// <summary>取当前语言的提示。配置库不可用时查不到 language 表，返回内联的源语言文案。</summary>
         public static string Get(LaunchFailureKind kind)
         {

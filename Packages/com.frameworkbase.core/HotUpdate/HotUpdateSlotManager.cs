@@ -47,6 +47,9 @@ namespace Framework.HotUpdate
             /// </summary>
             public int UnconfirmedLaunchCount;
             public long UpdatedAtUnixSeconds;
+
+            /// <summary>取副本用于修改：写盘成功后才替换内存状态，写盘失败时两边仍然一致、可以重做。字段都是值或字符串，浅拷贝即可。</summary>
+            public InstallState Clone() => (InstallState)MemberwiseClone();
         }
 
         /// <summary>
@@ -416,7 +419,7 @@ namespace Framework.HotUpdate
                         Directory.Move(stagingDirectory, finalDirectory);
                     }
 
-                    InstallState state = CurrentState();
+                    InstallState state = CurrentState().Clone();
                     if (!string.Equals(state.AppVersion, Application.version, StringComparison.Ordinal))
                         state = NewState();
 
@@ -454,7 +457,7 @@ namespace Framework.HotUpdate
         {
             lock (Sync)
             {
-                InstallState state = CurrentState();
+                InstallState state = CurrentState().Clone();
                 if (string.IsNullOrEmpty(state.PendingConfirmationSlot))
                 {
                     // 无 Pending 也要确认启动成功：已确认槽（含 LKG）完成启动即重置崩溃循环计数。
@@ -577,7 +580,7 @@ namespace Framework.HotUpdate
         {
             lock (Sync)
             {
-                InstallState state = CurrentState();
+                InstallState state = CurrentState().Clone();
                 if (string.IsNullOrEmpty(state.PendingConfirmationSlot))
                     return;
 

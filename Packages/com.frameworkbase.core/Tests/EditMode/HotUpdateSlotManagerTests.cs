@@ -239,7 +239,7 @@ namespace Framework.Tests
         }
 
         /// <summary>注入 AppConfig 缓存实例，用于在用例内开关热更信任根。</summary>
-        private static void SetAppConfigForTest(AppConfigAsset config)
+        internal static void SetAppConfigForTest(AppConfigAsset config)
         {
             typeof(AppConfig)
                 .GetField("_cached", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
@@ -273,7 +273,7 @@ namespace Framework.Tests
         /// <summary>
         /// 创建 staging、写入所有清单文件并提交为待确认槽。
         /// </summary>
-        private static void Commit(UpdateInfo update)
+        internal static void Commit(UpdateInfo update)
         {
             string staging = PrepareFiles(update);
             Assert.IsTrue(HotUpdateSlotManager.CommitStagingSlot(update, staging, proof: null, out string error), error);
@@ -297,7 +297,7 @@ namespace Framework.Tests
         /// <summary>
         /// 创建与当前整包版本一致、文件集合完整的测试更新清单。
         /// </summary>
-        private static UpdateInfo CreateUpdate(int codeVersion, byte seed)
+        internal static UpdateInfo CreateUpdate(int codeVersion, byte seed)
         {
             var patches = new List<PatchFile>();
             string[] files = VersionManager.HotUpdateAssemblyFileNames;

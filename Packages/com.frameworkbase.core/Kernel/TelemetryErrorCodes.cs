@@ -22,6 +22,8 @@ namespace Framework.Core
             public const string HotUpdateAssemblyLoadFailed = "LF_HOTUPDATE_ASSEMBLY_LOAD_FAILED";
             /// <summary>热更程序集已装入，但业务入口没有启动成功。</summary>
             public const string HotfixStartFailed = "LF_HOTFIX_START_FAILED";
+            /// <summary>业务已启动，但确认本次内容时写盘失败；玩家可重试补完。</summary>
+            public const string ContentCommitFailed = "LF_CONTENT_COMMIT_FAILED";
             public const string UnhandledException = "LF_UNHANDLED_EXCEPTION";
         }
 

@@ -67,6 +67,7 @@ namespace Framework.Core
         ///   4. version.json 提交（事实源：槽清单代码版本 + 本次确认的资源版本）。
         /// </para>
         /// </summary>
+        /// <remarks>各步骤写盘成功后才更新内存状态，且都可重复执行，因此中途抛异常后可以从头再调用一次。</remarks>
         /// <param name="run">本次启动的内容变更。</param>
         public static void Commit(LaunchRun run)
         {

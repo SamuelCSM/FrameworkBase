@@ -44,6 +44,15 @@ namespace Framework.HotUpdate
         /// <summary>按加载顺序记录的全部已加载热更程序集（依赖在前，被依赖方在后）。</summary>
         private readonly List<Assembly> _loadedHotUpdateAssemblies = new List<Assembly>();
 
+        /// <summary>业务入口是否已调用过。入口的注册收不回来，成功与否都不能再调一次。</summary>
+        private bool _hotfixStartInvoked;
+
+        /// <summary>
+        /// 本进程是否已开始装入热更程序集。装入不可撤销：运行时没有卸载，HybridCLR 也拒绝再次装入同名程序集，
+        /// 所以变为 true 之后，更换代码版本或重来一遍启动都只能重启进程。
+        /// </summary>
+        public bool AssemblyLoadStarted { get; private set; }
+
         private PatchDownloader _patchDownloader;
         private FileVerifier _fileVerifier;
         private IStorageCapacityProvider _storageCapacityProvider;
@@ -676,29 +685,40 @@ namespace Framework.HotUpdate
         /// 避免一端已修、另一端未修导致双端裁定分叉。
         /// </para>
         /// </summary>
+        /// <returns>有程序集取不到或缺入口程序集时返回 false。是否还能重来以 <see cref="AssemblyLoadStarted"/> 为准。</returns>
+        /// <exception cref="InvalidOperationException">本进程已经装入过。</exception>
         public async UniTask<bool> LoadHotUpdateAssemblyAsync()
         {
+            if (AssemblyLoadStarted)
+                throw new InvalidOperationException("热更程序集已装入本进程，不能再次装入，只能重启进程。");
+
             GameLog.Log("[HotUpdateManager] 开始加载热更新程序集");
 
             try
             {
-                _loadedHotUpdateAssemblies.Clear();
-                _hotUpdateAssembly = null;
-
-                // 按依赖顺序逐个装入，确保被依赖程序集（协议目录等）先于引用它们的 HotUpdate 就绪。
-                foreach (string bytesFileName in VersionManager.HotUpdateAssemblyFileNames)
+                // 先取齐再装入：读取失败时运行时还没有被触碰，回滚后可以重来。
+                string[] fileNames = VersionManager.HotUpdateAssemblyFileNames;
+                var loads = new List<Func<Assembly>>(fileNames.Length);
+                foreach (string bytesFileName in fileNames)
                 {
-                    string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
                     Func<Assembly> load = await PrepareAssemblyAsync(bytesFileName);
                     if (load == null)
                     {
-                        GameLog.Error($"[HotUpdateManager] 取不到热更程序集: {assemblyName}");
+                        GameLog.Error($"[HotUpdateManager] 取不到热更程序集: {bytesFileName}");
                         return false;
                     }
+                    loads.Add(load);
+                }
 
-                    Assembly assembly = load();
+                // 装入中途抛异常时无从得知运行时登记到了哪一步，因此在第一次装入之前就置位。
+                AssemblyLoadStarted = true;
+
+                // 按依赖顺序逐个装入，确保被依赖程序集（协议目录等）先于引用它们的 HotUpdate 就绪。
+                for (int i = 0; i < loads.Count; i++)
+                {
+                    Assembly assembly = loads[i]();
                     _loadedHotUpdateAssemblies.Add(assembly);
-                    if (assemblyName == VersionManager.EntryHotUpdateAssemblyName)
+                    if (VersionManager.ToAssemblyName(fileNames[i]) == VersionManager.EntryHotUpdateAssemblyName)
                         _hotUpdateAssembly = assembly;
 
                     GameLog.Log($"[HotUpdateManager] 热更程序集加载成功: {assembly.FullName}");
@@ -754,10 +774,14 @@ namespace Framework.HotUpdate
         }
         
         /// <summary>
-        /// 启动热更新逻辑
+        /// 调用业务热更入口。每个进程只能调用一次：入口会注册事件与钩子，失败时可能只注册了一半，再调一次就会重复。
         /// </summary>
+        /// <exception cref="InvalidOperationException">本进程已经调用过业务入口，或入口程序集尚未装入。</exception>
         public virtual bool StartHotfix()
         {
+            if (_hotfixStartInvoked)
+                throw new InvalidOperationException("业务热更入口已调用过，不能再次启动，只能重启进程。");
+
             try
             {
                 if (_hotUpdateAssembly == null)
@@ -773,6 +797,7 @@ namespace Framework.HotUpdate
                 if (startMethod == null)
                     throw new MissingMethodException(entryType.FullName, "Start");
 
+                _hotfixStartInvoked = true;
                 startMethod.Invoke(entryInstance, null);
                 GameLog.Log("[HotUpdateManager] 热更新入口启动成功。");
                 OnUpdateComplete?.Invoke();
