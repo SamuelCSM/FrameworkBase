@@ -386,6 +386,27 @@ namespace Framework.HotUpdate
         private static string _cachedPackagedAppVersion;
         private static UpdateInfo _cachedPackagedVersion;
 
+#if UNITY_INCLUDE_TESTS
+        /// <summary>
+        /// 仅供测试注入隔离路径，避免 EditMode 测试读写开发者真实 persistentDataPath 下的版本文件。
+        /// 正式 Player 不编译该入口。
+        /// </summary>
+        internal static string TestPersistentVersionPathOverride;
+#endif
+
+        /// <summary>热更后写回的本地版本文件路径，读写两侧统一从这里取。</summary>
+        internal static string PersistentVersionPath
+        {
+            get
+            {
+#if UNITY_INCLUDE_TESTS
+                if (!string.IsNullOrEmpty(TestPersistentVersionPathOverride))
+                    return TestPersistentVersionPathOverride;
+#endif
+                return System.IO.Path.Combine(Application.persistentDataPath, "version.json");
+            }
+        }
+
         /// <summary>
         /// 可选的包内版本异步读取器覆盖入口，默认走 <see cref="StreamingAssetsBytesReader.ReadAsync"/>。
         /// 仅用于测试注入，模拟 Android APK 内异步读取 <c>StreamingAssets/version.json</c> 的行为。
@@ -489,7 +510,7 @@ namespace Framework.HotUpdate
             packaged.PatchFiles.Clear();
             packaged.Type = UpdateType.None;
 
-            string persistentPath = System.IO.Path.Combine(Application.persistentDataPath, "version.json");
+            string persistentPath = PersistentVersionPath;
             if (FileStorages.Shared.FileExists(persistentPath))
             {
                 try
@@ -650,7 +671,7 @@ namespace Framework.HotUpdate
             {
                 versionInfo.AppVersion = Application.version;
                 versionInfo.PatchFiles ??= new List<PatchFile>();
-                string versionFilePath = System.IO.Path.Combine(Application.persistentDataPath, "version.json");
+                string versionFilePath = PersistentVersionPath;
                 string json = JsonSerializers.Shared.ToJson(versionInfo, true);
                 FileStorages.Shared.AtomicWriteText(versionFilePath, json, versionFilePath + ".bak");
             }

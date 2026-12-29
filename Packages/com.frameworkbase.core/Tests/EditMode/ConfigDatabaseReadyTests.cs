@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text.RegularExpressions;
 using Framework.Data;
+using Framework.HotUpdate;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -23,12 +24,18 @@ namespace Framework.Tests
             Directory.CreateDirectory(_root);
             _packagedPath = Path.Combine(_root, "packaged.db");
             _installedPath = Path.Combine(_root, "installed", "config.db");
+            // 是否更新取决于本地热更版本，不能读到本机真实的热更记录
+            VersionManager.TestPersistentVersionPathOverride = Path.Combine(_root, "version.json");
             _manager = new ConfigManager();
             _manager.Initialize(_installedPath);
         }
 
         [TearDown]
-        public void TearDown() => Directory.Delete(_root, true);
+        public void TearDown()
+        {
+            VersionManager.TestPersistentVersionPathOverride = null;
+            Directory.Delete(_root, true);
+        }
 
         [Test]
         public void 随包库打不开时不报告就绪()
@@ -81,6 +88,19 @@ namespace Framework.Tests
             WriteDatabase(_packagedPath, 1);
             Install();
             WriteDatabase(_installedPath, 9);
+
+            Assert.IsTrue(Install());
+            Assert.AreEqual(9, ReadValue());
+        }
+
+        [Test]
+        public void 本地热更版本高于新安装包时保留热更装上的库()
+        {
+            WriteDatabase(_packagedPath, 1);
+            Install();
+            WriteDatabase(_installedPath, 9);
+            WriteDatabase(_packagedPath, 2);
+            VersionManager.SaveLocalVersion(new UpdateInfo { ResourceVersion = int.MaxValue });
 
             Assert.IsTrue(Install());
             Assert.AreEqual(9, ReadValue());

@@ -605,7 +605,7 @@ namespace Framework
         /// </summary>
         private async UniTask<bool> HasHotUpdateNewerThanPackagedAsync()
         {
-            HotUpdate.UpdateInfo persistent = TryReadVersionInfo(Path.Combine(Application.persistentDataPath, "version.json"));
+            HotUpdate.UpdateInfo persistent = TryReadVersionInfo(HotUpdate.VersionManager.PersistentVersionPath);
             if (persistent == null || !string.Equals(persistent.AppVersion, Application.version, StringComparison.Ordinal))
                 return false;
 
