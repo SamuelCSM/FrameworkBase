@@ -685,51 +685,24 @@ namespace Framework.HotUpdate
                 _loadedHotUpdateAssemblies.Clear();
                 _hotUpdateAssembly = null;
 
-#if UNITY_EDITOR
-                // 编辑器模式：热更程序集已由 Unity 正常编译并加载到当前 AppDomain，直接取用即可，
-                // 无需读取 *.dll.bytes。按依赖顺序逐个解析以保持与真机一致的语义与日志。
-                var loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies();
-
+                // 按依赖顺序逐个装入，确保被依赖程序集（协议目录等）先于引用它们的 HotUpdate 就绪。
                 foreach (string bytesFileName in VersionManager.HotUpdateAssemblyFileNames)
                 {
                     string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
-                    Assembly assembly = loadedAssemblies
-                        .FirstOrDefault(a => a.GetName().Name == assemblyName);
-
-                    if (assembly == null)
+                    Func<Assembly> load = await PrepareAssemblyAsync(bytesFileName);
+                    if (load == null)
                     {
-                        GameLog.Error($"[HotUpdateManager] 在编辑器中找不到热更程序集: {assemblyName}");
+                        GameLog.Error($"[HotUpdateManager] 取不到热更程序集: {assemblyName}");
                         return false;
                     }
 
-                    _loadedHotUpdateAssemblies.Add(assembly);
-                    if (assemblyName == VersionManager.EntryHotUpdateAssemblyName)
-                        _hotUpdateAssembly = assembly;
-
-                    GameLog.Log($"[HotUpdateManager] 编辑器模式：使用已加载程序集 {assemblyName}");
-                }
-#else
-                // 真机（IL2CPP）：HybridCLR 解释域通过 Assembly.Load 加载热更 DLL，须先完成 LoadMetadataAsync。
-                // 按依赖顺序逐个加载，确保被依赖程序集（协议目录等）先于引用它们的 HotUpdate 就绪。
-                foreach (string bytesFileName in VersionManager.HotUpdateAssemblyFileNames)
-                {
-                    string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
-
-                    byte[] dllBytes = await ReadHotUpdateDllBytesAsync(bytesFileName);
-                    if (dllBytes == null || dllBytes.Length == 0)
-                    {
-                        GameLog.Error($"[HotUpdateManager] 无法读取热更程序集字节: {bytesFileName}");
-                        return false;
-                    }
-
-                    Assembly assembly = Assembly.Load(dllBytes);
+                    Assembly assembly = load();
                     _loadedHotUpdateAssemblies.Add(assembly);
                     if (assemblyName == VersionManager.EntryHotUpdateAssemblyName)
                         _hotUpdateAssembly = assembly;
 
                     GameLog.Log($"[HotUpdateManager] 热更程序集加载成功: {assembly.FullName}");
                 }
-#endif
 
                 if (_hotUpdateAssembly == null)
                 {
@@ -745,6 +718,25 @@ namespace Framework.HotUpdate
                 GameLog.Error($"[HotUpdateManager] 加载热更新程序集失败: {ex.Message}");
                 throw;
             }
+        }
+
+        /// <summary>
+        /// 取得一个热更程序集并返回装入动作；取不到时返回 null。只做读取，不触碰运行时，因此失败后可以重来。
+        /// 编辑器里程序集已由 Unity 编译并加载，装入动作只是返回它；真机由 HybridCLR 接管 Assembly.Load，须先完成 <see cref="LoadMetadataAsync"/>。
+        /// </summary>
+        /// <param name="bytesFileName">程序集的 bytes 文件名。</param>
+        internal virtual async UniTask<Func<Assembly>> PrepareAssemblyAsync(string bytesFileName)
+        {
+#if UNITY_EDITOR
+            await UniTask.CompletedTask;
+            string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
+            Assembly compiled = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => a.GetName().Name == assemblyName);
+            return compiled == null ? (Func<Assembly>)null : () => compiled;
+#else
+            byte[] dllBytes = await ReadHotUpdateDllBytesAsync(bytesFileName);
+            return dllBytes == null || dllBytes.Length == 0 ? (Func<Assembly>)null : () => Assembly.Load(dllBytes);
+#endif
         }
 
         /// <summary>读取指定热更 DLL：优先 persistent（已下载补丁），回退 StreamingAssets 首包。</summary>
@@ -764,7 +756,7 @@ namespace Framework.HotUpdate
         /// <summary>
         /// 启动热更新逻辑
         /// </summary>
-        public bool StartHotfix()
+        public virtual bool StartHotfix()
         {
             try
             {

@@ -20,6 +20,8 @@ namespace Framework.Core
             public const string CodeDownloadFailed = "LF_CODE_DOWNLOAD_FAILED";
             public const string MetadataLoadFailed = "LF_METADATA_LOAD_FAILED";
             public const string HotUpdateAssemblyLoadFailed = "LF_HOTUPDATE_ASSEMBLY_LOAD_FAILED";
+            /// <summary>热更程序集已装入，但业务入口没有启动成功。</summary>
+            public const string HotfixStartFailed = "LF_HOTFIX_START_FAILED";
             public const string UnhandledException = "LF_UNHANDLED_EXCEPTION";
         }
 
