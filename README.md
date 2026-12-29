@@ -35,7 +35,7 @@ Tools/ci/                    本地 CI 门禁脚本（run-ci.ps1）与 CI 说明
 
 | 能力 | 状态 | 入口 |
 |---|---|---|
-| 启动流程 | ✅ 九步序列 + 重试 + 强更闸门 + 阶段埋点 | `Core/LaunchFlow.cs` |
+| 启动流程 | ✅ 九步序列 + 重试 / 重启引导 + 强更闸门 + 阶段埋点 | `Core/LaunchFlow.cs` |
 | 热更（资源+代码） | ✅ HybridCLR + Addressables 三版本闭环 | `HotUpdate/` |
 | 热更安全 | ✅ prod 强制 HTTPS / 清单 RSA 签名 / 补丁强制 MD5 / 构建期门禁 | `HotUpdate/UpdateSecurity.cs` |
 | 网络 | ✅ TCP + 心跳 + 指数退避重连 + 重连后重鉴权 + TLS 指纹固定选项 | `Network/` |

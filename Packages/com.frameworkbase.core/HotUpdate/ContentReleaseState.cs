@@ -121,5 +121,16 @@ namespace Framework.HotUpdate
 
         /// <summary>状态最近更新时间。</summary>
         public long UpdatedAtUnixSeconds;
+
+        /// <summary>深拷贝，修改副本不影响原状态。</summary>
+        public ContentReleaseState Clone()
+        {
+            var copy = (ContentReleaseState)MemberwiseClone();
+            copy.Committing = Committing?.Clone();
+            copy.Pending = Pending?.Clone();
+            copy.Active = Active?.Clone();
+            copy.LastKnownGood = LastKnownGood?.Clone();
+            return copy;
+        }
     }
 }

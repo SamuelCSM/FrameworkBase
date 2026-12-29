@@ -175,8 +175,7 @@ namespace Framework.HotUpdate
                     report.FactoryResetPerformed = true;
                     _logError("[ContentRelease] 状态文件损坏且无可用快照：已回退出厂 Catalog 基线（安全兜底）。");
                 }
-                _state = NewState();
-                Save();
+                Save(NewState());
                 return report;
             }
 
@@ -186,9 +185,8 @@ namespace Framework.HotUpdate
             {
                 if (!string.IsNullOrEmpty(state.AppVersion))
                     _log($"[ContentRelease] 整包版本已变化：{state.AppVersion} -> {_appVersion}，内容发行状态重置。");
-                _state = NewState();
                 _catalogSnapshot.Discard();
-                Save();
+                Save(NewState());
                 return report;
             }
 
@@ -233,26 +231,23 @@ namespace Framework.HotUpdate
                     _logError($"[ContentRelease] 检测到未确认发行 {state.Pending.ReleaseId}，已回滚" +
                               $"（Catalog 恢复={report.CatalogRestored}）。代码槽由槽管理器自行回滚，" +
                               "配置数据库由调用方按备份状态恢复。");
-                    state.Pending = new ContentReleaseRecord();
-                    Save();
+                    Update(next => next.Pending = new ContentReleaseRecord());
                 }
             }
 
             // ── 3. 内容级 Crash-loop：已确认发行也反复启动失败时回退出厂内容 ──────────
             if (!state.Active.IsEmpty)
             {
-                state.UnconfirmedLaunchCount++;
-                if (state.UnconfirmedLaunchCount > MaxUnconfirmedLaunchAttempts)
+                if (state.UnconfirmedLaunchCount >= MaxUnconfirmedLaunchAttempts)
                 {
                     _logError($"[ContentRelease] 发行 {state.Active.ReleaseId} 连续 " +
-                              $"{state.UnconfirmedLaunchCount - 1} 次启动未确认，触发内容级出厂回退。");
+                              $"{state.UnconfirmedLaunchCount} 次启动未确认，触发内容级出厂回退。");
                     _catalogSnapshot.ResetCacheToFactory();
-                    _state = NewState();
-                    Save();
+                    Save(NewState());
                     report.FactoryResetPerformed = true;
                     return report;
                 }
-                Save();
+                Update(next => next.UnconfirmedLaunchCount++);
             }
 
             return report;
@@ -288,19 +283,14 @@ namespace Framework.HotUpdate
             record.HasCatalogSnapshot = true;
             record.InstalledAtUnixSeconds = Now();
 
-            ContentReleaseState state = State;
-            state.Pending = record;
-            state.UpdatedAtUnixSeconds = Now();
-
             try
             {
-                Save();
+                Update(next => next.Pending = record);
             }
             catch (Exception ex)
             {
                 _logError($"[ContentRelease] Pending 状态落盘失败，本次内容更新中止：{ex.Message}");
                 _catalogSnapshot.Discard();
-                state.Pending = new ContentReleaseRecord();
                 return false;
             }
 
@@ -321,21 +311,18 @@ namespace Framework.HotUpdate
             if (state.Pending.IsEmpty)
             {
                 if (state.UnconfirmedLaunchCount != 0)
-                {
-                    state.UnconfirmedLaunchCount = 0;
-                    state.UpdatedAtUnixSeconds = Now();
-                    Save();
-                }
+                    Update(next => next.UnconfirmedLaunchCount = 0);
                 return null;
             }
 
             ContentReleaseRecord confirmed = state.Pending;
-            state.Active = confirmed;
-            state.LastKnownGood = confirmed.Clone();
-            state.Pending = new ContentReleaseRecord();
-            state.UnconfirmedLaunchCount = 0;
-            state.UpdatedAtUnixSeconds = Now();
-            Save();
+            Update(next =>
+            {
+                next.Active = confirmed.Clone();
+                next.LastKnownGood = confirmed.Clone();
+                next.Pending = new ContentReleaseRecord();
+                next.UnconfirmedLaunchCount = 0;
+            });
             _catalogSnapshot.Discard();
 
             _log($"[ContentRelease] 发行已确认并提升为 LKG：{confirmed.ReleaseId}。");
@@ -359,11 +346,13 @@ namespace Framework.HotUpdate
                 return; // 幂等：同一发行的提交日志已存在
             }
 
-            state.Committing = state.Pending.Clone();
-            state.CommitInProgress = true;
-            state.UpdatedAtUnixSeconds = Now();
-            Save();
-            _log($"[ContentRelease] 进入确认提交阶段 {state.Committing.ReleaseId}，此后任何中断一律前滚补完。");
+            ContentReleaseRecord committing = state.Pending.Clone();
+            Update(next =>
+            {
+                next.Committing = committing;
+                next.CommitInProgress = true;
+            });
+            _log($"[ContentRelease] 进入确认提交阶段 {committing.ReleaseId}，此后任何中断一律前滚补完。");
         }
 
         /// <summary>
@@ -377,10 +366,11 @@ namespace Framework.HotUpdate
                 return; // 幂等
 
             string id = state.Committing.ReleaseId;
-            state.CommitInProgress = false;
-            state.Committing = new ContentReleaseRecord();
-            state.UpdatedAtUnixSeconds = Now();
-            Save();
+            Update(next =>
+            {
+                next.CommitInProgress = false;
+                next.Committing = new ContentReleaseRecord();
+            });
             _log($"[ContentRelease] 确认提交完成 {id}，提交日志已清除。");
         }
 
@@ -415,9 +405,7 @@ namespace Framework.HotUpdate
                 return;
             }
 
-            state.Pending = new ContentReleaseRecord();
-            state.UpdatedAtUnixSeconds = Now();
-            Save();
+            Update(next => next.Pending = new ContentReleaseRecord());
 
             _logError($"[ContentRelease] 发行 {failedId} 已标记失败（{reason}），" +
                       $"Catalog 恢复={restored}。本进程内已激活的 Catalog 无法卸载，请结束本次启动。");
@@ -476,13 +464,26 @@ namespace Framework.HotUpdate
             UpdatedAtUnixSeconds = Now(),
         };
 
-        private void Save()
+        /// <summary>
+        /// 在副本上修改并落盘。写盘抛异常时内存状态保持原样：提交日志等判断只看内存，
+        /// 若内存先于磁盘前进，重试会误以为该步已经完成而跳过。
+        /// </summary>
+        private void Update(Action<ContentReleaseState> change)
+        {
+            ContentReleaseState next = State.Clone();
+            change(next);
+            next.UpdatedAtUnixSeconds = Now();
+            Save(next);
+        }
+
+        /// <summary>原子写盘，成功后才替换内存状态。</summary>
+        private void Save(ContentReleaseState next)
         {
             Directory.CreateDirectory(_rootDirectory);
-            ContentReleaseState state = State;
-            state.AppVersion = _appVersion;
+            next.AppVersion = _appVersion;
             FileStorages.Shared.AtomicWriteText(
-                StatePath, JsonSerializers.Shared.ToJson(state, true), StatePath + ".bak");
+                StatePath, JsonSerializers.Shared.ToJson(next, true), StatePath + ".bak");
+            _state = next;
         }
 
         private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();

@@ -44,6 +44,15 @@ namespace Framework.HotUpdate
         /// <summary>按加载顺序记录的全部已加载热更程序集（依赖在前，被依赖方在后）。</summary>
         private readonly List<Assembly> _loadedHotUpdateAssemblies = new List<Assembly>();
 
+        /// <summary>业务入口是否已调用过。入口的注册收不回来，成功与否都不能再调一次。</summary>
+        private bool _hotfixStartInvoked;
+
+        /// <summary>
+        /// 本进程是否已开始装入热更程序集。装入不可撤销：运行时没有卸载，HybridCLR 也拒绝再次装入同名程序集，
+        /// 所以变为 true 之后，更换代码版本或重来一遍启动都只能重启进程。
+        /// </summary>
+        public bool AssemblyLoadStarted { get; private set; }
+
         private PatchDownloader _patchDownloader;
         private FileVerifier _fileVerifier;
         private IStorageCapacityProvider _storageCapacityProvider;
@@ -676,60 +685,44 @@ namespace Framework.HotUpdate
         /// 避免一端已修、另一端未修导致双端裁定分叉。
         /// </para>
         /// </summary>
+        /// <returns>有程序集取不到或缺入口程序集时返回 false。是否还能重来以 <see cref="AssemblyLoadStarted"/> 为准。</returns>
+        /// <exception cref="InvalidOperationException">本进程已经装入过。</exception>
         public async UniTask<bool> LoadHotUpdateAssemblyAsync()
         {
+            if (AssemblyLoadStarted)
+                throw new InvalidOperationException("热更程序集已装入本进程，不能再次装入，只能重启进程。");
+
             GameLog.Log("[HotUpdateManager] 开始加载热更新程序集");
 
             try
             {
-                _loadedHotUpdateAssemblies.Clear();
-                _hotUpdateAssembly = null;
-
-#if UNITY_EDITOR
-                // 编辑器模式：热更程序集已由 Unity 正常编译并加载到当前 AppDomain，直接取用即可，
-                // 无需读取 *.dll.bytes。按依赖顺序逐个解析以保持与真机一致的语义与日志。
-                var loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies();
-
-                foreach (string bytesFileName in VersionManager.HotUpdateAssemblyFileNames)
+                // 先取齐再装入：读取失败时运行时还没有被触碰，回滚后可以重来。
+                string[] fileNames = VersionManager.HotUpdateAssemblyFileNames;
+                var loads = new List<Func<Assembly>>(fileNames.Length);
+                foreach (string bytesFileName in fileNames)
                 {
-                    string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
-                    Assembly assembly = loadedAssemblies
-                        .FirstOrDefault(a => a.GetName().Name == assemblyName);
-
-                    if (assembly == null)
+                    Func<Assembly> load = await PrepareAssemblyAsync(bytesFileName);
+                    if (load == null)
                     {
-                        GameLog.Error($"[HotUpdateManager] 在编辑器中找不到热更程序集: {assemblyName}");
+                        GameLog.Error($"[HotUpdateManager] 取不到热更程序集: {bytesFileName}");
                         return false;
                     }
-
-                    _loadedHotUpdateAssemblies.Add(assembly);
-                    if (assemblyName == VersionManager.EntryHotUpdateAssemblyName)
-                        _hotUpdateAssembly = assembly;
-
-                    GameLog.Log($"[HotUpdateManager] 编辑器模式：使用已加载程序集 {assemblyName}");
+                    loads.Add(load);
                 }
-#else
-                // 真机（IL2CPP）：HybridCLR 解释域通过 Assembly.Load 加载热更 DLL，须先完成 LoadMetadataAsync。
-                // 按依赖顺序逐个加载，确保被依赖程序集（协议目录等）先于引用它们的 HotUpdate 就绪。
-                foreach (string bytesFileName in VersionManager.HotUpdateAssemblyFileNames)
+
+                // 装入中途抛异常时无从得知运行时登记到了哪一步，因此在第一次装入之前就置位。
+                AssemblyLoadStarted = true;
+
+                // 按依赖顺序逐个装入，确保被依赖程序集（协议目录等）先于引用它们的 HotUpdate 就绪。
+                for (int i = 0; i < loads.Count; i++)
                 {
-                    string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
-
-                    byte[] dllBytes = await ReadHotUpdateDllBytesAsync(bytesFileName);
-                    if (dllBytes == null || dllBytes.Length == 0)
-                    {
-                        GameLog.Error($"[HotUpdateManager] 无法读取热更程序集字节: {bytesFileName}");
-                        return false;
-                    }
-
-                    Assembly assembly = Assembly.Load(dllBytes);
+                    Assembly assembly = loads[i]();
                     _loadedHotUpdateAssemblies.Add(assembly);
-                    if (assemblyName == VersionManager.EntryHotUpdateAssemblyName)
+                    if (VersionManager.ToAssemblyName(fileNames[i]) == VersionManager.EntryHotUpdateAssemblyName)
                         _hotUpdateAssembly = assembly;
 
                     GameLog.Log($"[HotUpdateManager] 热更程序集加载成功: {assembly.FullName}");
                 }
-#endif
 
                 if (_hotUpdateAssembly == null)
                 {
@@ -747,6 +740,25 @@ namespace Framework.HotUpdate
             }
         }
 
+        /// <summary>
+        /// 取得一个热更程序集并返回装入动作；取不到时返回 null。只做读取，不触碰运行时，因此失败后可以重来。
+        /// 编辑器里程序集已由 Unity 编译并加载，装入动作只是返回它；真机由 HybridCLR 接管 Assembly.Load，须先完成 <see cref="LoadMetadataAsync"/>。
+        /// </summary>
+        /// <param name="bytesFileName">程序集的 bytes 文件名。</param>
+        internal virtual async UniTask<Func<Assembly>> PrepareAssemblyAsync(string bytesFileName)
+        {
+#if UNITY_EDITOR
+            await UniTask.CompletedTask;
+            string assemblyName = VersionManager.ToAssemblyName(bytesFileName);
+            Assembly compiled = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => a.GetName().Name == assemblyName);
+            return compiled == null ? (Func<Assembly>)null : () => compiled;
+#else
+            byte[] dllBytes = await ReadHotUpdateDllBytesAsync(bytesFileName);
+            return dllBytes == null || dllBytes.Length == 0 ? (Func<Assembly>)null : () => Assembly.Load(dllBytes);
+#endif
+        }
+
         /// <summary>读取指定热更 DLL：优先 persistent（已下载补丁），回退 StreamingAssets 首包。</summary>
         private static async UniTask<byte[]> ReadHotUpdateDllBytesAsync(string fileName)
         {
@@ -762,10 +774,14 @@ namespace Framework.HotUpdate
         }
         
         /// <summary>
-        /// 启动热更新逻辑
+        /// 调用业务热更入口。每个进程只能调用一次：入口会注册事件与钩子，失败时可能只注册了一半，再调一次就会重复。
         /// </summary>
-        public bool StartHotfix()
+        /// <exception cref="InvalidOperationException">本进程已经调用过业务入口，或入口程序集尚未装入。</exception>
+        public virtual bool StartHotfix()
         {
+            if (_hotfixStartInvoked)
+                throw new InvalidOperationException("业务热更入口已调用过，不能再次启动，只能重启进程。");
+
             try
             {
                 if (_hotUpdateAssembly == null)
@@ -781,6 +797,7 @@ namespace Framework.HotUpdate
                 if (startMethod == null)
                     throw new MissingMethodException(entryType.FullName, "Start");
 
+                _hotfixStartInvoked = true;
                 startMethod.Invoke(entryInstance, null);
                 GameLog.Log("[HotUpdateManager] 热更新入口启动成功。");
                 OnUpdateComplete?.Invoke();
