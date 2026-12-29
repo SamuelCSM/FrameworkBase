@@ -27,6 +27,9 @@ namespace Framework.Core
         private IDisposable _playerLogoutSub;
         private EventSubscription _privacyConsentSub;
 
+        /// <summary>启动、登录与登出期间对过场遮罩的持有；业务入口完成后放开。</summary>
+        private IDisposable _sessionCover;
+
         // 应用主状态机（Login ⇄ InGame）：登录、业务接管、登出拆卸、回登录全部由它串行编排。
         private AppFlow _appFlow;
         private CancellationTokenSource _appFlowCts;
@@ -90,6 +93,12 @@ namespace Framework.Core
 
         /// <summary>轻提示管理器 — 全局 Toast / 飘字请求调度</summary>
         public static TipManager           Tips      { get; private set; }
+
+        /// <summary>
+        /// 过场遮罩（ADR-020）：切换场景或整屏界面期间盖住画面，用的是启动加载页。
+        /// 从启动到业务入口完成、登出拆卸到再次进入业务，框架自己持有；其后的切换由业务持有。启动加载页未配置时为 null。
+        /// </summary>
+        public static ScreenCover Cover { get; private set; }
 
         /// <summary>配置管理器 — 游戏配置表数据读取</summary>
         public static ConfigManager        RefData   { get; private set; }
@@ -290,6 +299,8 @@ namespace Framework.Core
             var loadingGO   = Instantiate(_loadingViewPrefab.gameObject, systemRoot);
             var loadingView = loadingGO.GetComponent<LoadingView>();
             var loading     = new LoadingWindow(loadingView);
+            Cover           = new ScreenCover(loading);
+            _sessionCover   = Cover.Hold();
 
             if (_reconnectPanelPrefab != null)
                 Instantiate(_reconnectPanelPrefab, systemRoot);
@@ -301,7 +312,7 @@ namespace Framework.Core
         }
 
         /// <summary>
-        /// 启动链路：LaunchFlow（热更/资源引导，只跑一次、不进状态机）完成并销毁 Loading 后，
+        /// 启动链路：LaunchFlow（热更/资源引导，只跑一次、不进状态机）完成后，
         /// 把粗粒度生命周期交给 AppFlow 主状态机：Login ⇄ InGame，登出拆卸后自动回到登录页。
         /// </summary>
         private async UniTaskVoid RunLaunchAndLoginAsync(LoadingWindow loading, Transform systemRoot)
@@ -329,15 +340,24 @@ namespace Framework.Core
             {
                 BeforeLoginAsync = token => OnBeforeLoginAsync?.Invoke(token) ?? UniTask.CompletedTask,
                 RunLoginAsync = token =>
-                    LoginFlow.RunAsync(_loginViewPrefab, systemRoot).AttachExternalCancellation(token),
+                    LoginFlow.RunAsync(_loginViewPrefab, systemRoot, loading, token).AttachExternalCancellation(token),
                 BindIdentity = result =>
                 {
                     // 登录成功后统一贯通玩家身份到存档隔离 / 埋点 / 远配 / 崩溃归因（组合根职责）。
                     BindLoggedInIdentity(result);
                     GameLog.Log($"[GameEntry] 登录完成 userId={result.UserId} token={(string.IsNullOrEmpty(result.SessionToken) ? "(none)" : "ok")}");
                 },
-                EnterBusinessAsync = EnterBusinessSessionAsync,
-                ExitBusiness = NotifyBusinessExit,
+                EnterBusinessAsync = async (result, token) =>
+                {
+                    try { await EnterBusinessSessionAsync(result, token); }
+                    finally { ReleaseSessionCover(); }
+                },
+                ExitBusiness = reason =>
+                {
+                    // 先盖住再拆业务界面，直到再次登录并进入业务
+                    _sessionCover ??= Cover.Hold(Language.GetOrDefault("#1_login_returning", "正在返回登录..."));
+                    NotifyBusinessExit(reason);
+                },
                 LogoutAuth = reason => Auth?.Logout(reason),
                 ClearIdentity = ClearLoggedInIdentity,
                 Info = message => GameLog.Log($"[AppFlow] {message}"),
@@ -350,10 +370,17 @@ namespace Framework.Core
             await _appFlow.RunAsync(_appFlowCts.Token);
         }
 
+        private void ReleaseSessionCover()
+        {
+            _sessionCover?.Dispose();
+            _sessionCover = null;
+        }
+
         /// <summary>
         /// 登录前的准入钩子：返回之前框架不恢复旧会话、不自动登录、也不打开登录界面，首次启动的隐私同意挂在这里。
         /// 调用时热更程序集、配置库与资源都已就绪；登出回到登录前会再次调用，已满足条件时应立即返回。
         /// 失败关闭：抛异常时不登录，框架稍后重新调用。赋值语义而非多播。
+        /// 此时过场遮罩仍盖着，需要玩家操作的界面打开后要用 <see cref="Cover"/> 的 <see cref="ScreenCover.Reveal"/> 掀开，操作完释放。
         /// </summary>
         public static Func<CancellationToken, UniTask> OnBeforeLoginAsync { get; set; }
 

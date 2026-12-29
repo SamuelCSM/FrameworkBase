@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Cysharp.Threading.Tasks;
 using Framework.Core.Auth;
 using Framework.Input;
@@ -8,7 +9,7 @@ using UnityEngine;
 namespace Framework.Core
 {
     /// <summary>
-    /// 登录流程编排：Loading 销毁后实例化随包 LoginView，驱动 AuthManager。
+    /// 登录流程编排：恢复旧会话、自动访客登录或随包 LoginView，驱动 AuthManager。
     /// </summary>
     public static class LoginFlow
     {
@@ -17,33 +18,52 @@ namespace Framework.Core
 
         /// <summary>
         /// 显示登录界面并等待一次成功登录。
-        /// 若 AppConfig.AutoGuestLogin 为 true，跳过 UI 直接以访客身份自动登录。
+        /// 若 AppConfig.AutoGuestLogin 为 true，跳过登录界面直接以访客身份自动登录；失败时在加载画面上说明原因，玩家点重试后再来。
         /// </summary>
-        public static async UniTask<LoginResult> RunAsync(LoginView prefab, Transform parent)
+        public static async UniTask<LoginResult> RunAsync(LoginView prefab, Transform parent, LoadingWindow loading, CancellationToken cancellationToken = default)
         {
             if (prefab == null)
                 throw new ArgumentNullException(nameof(prefab));
             if (parent == null)
                 throw new ArgumentNullException(nameof(parent));
 
+            while (true)
+            {
+                LoginResult automatic = await TryAutomaticLoginAsync();
+                if (automatic.Success)
+                    return automatic;
+                if (!AppConfig.Load().AutoGuestLogin)
+                    return await RunInteractiveAsync(prefab, parent);
+
+                GameLog.Warning($"[LoginFlow] 自动登录失败，等待玩家重试 code={automatic.ErrorCode} message={automatic.ErrorMessage}");
+                if (loading == null)
+                    throw new InvalidOperationException("自动登录失败，且没有可显示原因的加载画面。");
+                await loading.WaitForRetryAsync(LoginFailureText.Get(automatic.ErrorCode), cancellationToken);
+            }
+        }
+
+        /// <summary>不需要登录界面的登录：先恢复旧会话，再按配置以访客身份登录。</summary>
+        private static async UniTask<LoginResult> TryAutomaticLoginAsync()
+        {
             // 冷启动会话恢复（记住登录）：上次登录持久化的会话在此静默重登，命中即跳过登录界面。
             // 无持久会话 / 令牌失效 / 账号无令牌 时静默失败，继续走下面的自动访客登录或手动登录。
             using (InputBlockScope.Begin("RestoreSession"))
             {
                 LoginResult restored = await GameEntry.Auth.TryRestorePersistedSessionAsync();
-                if (restored.Success)
+                // 自动访客登录：内网测试包跳过登录界面，资源加载完直接进游戏
+                if (restored.Success || !AppConfig.Load().AutoGuestLogin)
                     return restored;
             }
 
-            // 自动访客登录：内网测试包跳过登录界面，资源加载完直接进游戏
-            if (AppConfig.Load().AutoGuestLogin)
+            using (InputBlockScope.Begin("AutoGuestLogin"))
             {
-                using (InputBlockScope.Begin("AutoGuestLogin"))
-                {
-                    return await GameEntry.Auth.LoginGuestAsync();
-                }
+                return await GameEntry.Auth.LoginGuestAsync();
             }
+        }
 
+        /// <summary>打开随包登录界面，直到登录成功。</summary>
+        private static async UniTask<LoginResult> RunInteractiveAsync(LoginView prefab, Transform parent)
+        {
             var go = UnityEngine.Object.Instantiate(prefab.gameObject, parent);
             var view = go.GetComponent<LoginView>();
             var window = new LoginWindow(view);

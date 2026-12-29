@@ -122,6 +122,9 @@ namespace Framework.Core
             /// <summary>是否实际安装了新配置数据库。</summary>
             public bool Updated;
 
+            /// <summary>安装终态；未执行配置应用时为 NotIncluded。失败时据此区分下载失败与本地数据失败。</summary>
+            public ConfigInstallStatus Status;
+
             /// <summary>失败终态与诊断信息（来自 ConfigInstallResult）；成功时为空。</summary>
             public string Message;
         }
@@ -306,6 +309,7 @@ namespace Framework.Core
                     Success = false,
                     Applied = true,
                     Updated = false,
+                    Status = installResult.Status,
                     Message = $"{installResult.Status}:{installResult.Message}",
                 };
             }
@@ -319,6 +323,7 @@ namespace Framework.Core
                 Success = true,
                 Applied = true,
                 Updated = installResult.DatabaseChanged,
+                Status = installResult.Status,
                 Message = "",
             };
         }

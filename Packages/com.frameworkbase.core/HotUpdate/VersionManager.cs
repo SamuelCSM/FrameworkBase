@@ -430,6 +430,13 @@ namespace Framework.HotUpdate
             return BuildLocalVersion(packaged);
         }
 
+        /// <summary>安装包自带的资源版本；包内没有版本文件时为 1，与 <see cref="GetLocalVersionAsync"/> 的默认值一致。</summary>
+        public static async UniTask<int> GetPackagedResourceVersionAsync()
+        {
+            await EnsurePackagedVersionLoadedAsync();
+            return _cachedPackagedAppVersion == Application.version ? _cachedPackagedVersion?.ResourceVersion ?? 1 : 1;
+        }
+
         /// <summary>确保包内出厂 <c>version.json</c> 已异步加载并缓存到内存。</summary>
         private static async UniTask EnsurePackagedVersionLoadedAsync()
         {
