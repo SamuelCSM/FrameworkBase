@@ -7,6 +7,8 @@
 
 ### 修复
 
+- **`AddressablesGroupSetupTests` 偶发失败并弄脏工程 Settings**：用例收尾直接覆盖工程默认 Settings 文件来还原，编辑器仍映射着该文件时
+  被系统拒绝（Win32 1224）。改为用例期间拦截它的落盘，收尾只还原内存，磁盘文件始终不变。
 - **Addressables 登记不再留下空分组**：资源已登记在与目录不同名的分组时（使用方把一个目录拆成多个分组），自动登记与
   `Register Assets (Sync)` 会先按目录名建组再查条目，留下空分组并改写 Settings，重新导入还会顺带改写同名分组的路径。
   两处共用 `AddrHelper.RegisterOrFixEntry`：先查条目，只有新登记才取得或创建分组。
