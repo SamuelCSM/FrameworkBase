@@ -450,13 +450,17 @@ namespace Framework.Save
 
         /// <summary>
         /// 异步读档。主档损坏自动 fallback 备份；两者都失败返回 new T()。
-        /// 读取后自动执行版本迁移（SaveData.OnMigrate）。
+        /// 读取后自动执行版本迁移（SaveData.OnMigrate）。须在主线程调用。
         /// </summary>
         public async UniTask<T> LoadAsync<T>(int slot = 0) where T : SaveData, new()
         {
             var savePath   = SlotPath<T>(slot);
             var backupPath = BackupPath<T>(slot);
             var userId     = _currentUserId;
+
+            // 解密在线程池进行，密钥须在此之前派生好：设备标识只能在主线程读取，
+            // 留到线程池里首次派生会抛异常，被当成坏档而返回默认值，下一次写档就会盖掉玩家的数据。
+            AesHelper.PrepareKeys(AesHelper.Purpose.Save);
 
             // 与同档案的写入互斥，避免读到写入过程中的中间态（删主档到 Move 之间的空窗）
             FileLockEntry fileLock = AcquireFileLock(savePath);

@@ -99,6 +99,13 @@ namespace Framework.Save
         }
 
         /// <summary>
+        /// 在当前线程派生并缓存指定用途域的子密钥。主密钥来源可能只允许主线程访问（默认的设备标识即如此），
+        /// 要在后台线程解密的调用方须先在主线程调用一次。
+        /// </summary>
+        /// <param name="purpose">用途域标签，取自 <see cref="Purpose"/>。</param>
+        internal static void PrepareKeys(string purpose) => GetKeys(purpose);
+
+        /// <summary>
         /// 取指定用途域的子密钥，未派生时在锁内派生并缓存。
         /// 派生输入含用途标签，因此存档域与凭证域即使同种子同 Salt 也得到互不相关的密钥。
         /// </summary>
