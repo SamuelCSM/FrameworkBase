@@ -32,8 +32,10 @@ namespace Framework.Save
         /// <summary>使用数据前检查此状态，决定是否需要重试。</summary>
         public SaveLoadStatus Status { get; }
 
-        /// <summary>由 <see cref="SaveManager"/> 在读档结束时封装数据及其来源。</summary>
-        internal SaveLoadResult(T data, SaveLoadStatus status)
+        /// <summary>封装数据及其来源。包外自行实现 <see cref="ISaveService"/> 时也要用它构造返回值，故公开。</summary>
+        /// <param name="data">读到的数据；无档或失败时传新建的默认实例，不得为 null。</param>
+        /// <param name="status">本次读取的结果分类。</param>
+        public SaveLoadResult(T data, SaveLoadStatus status)
         {
             Data = data;
             Status = status;
