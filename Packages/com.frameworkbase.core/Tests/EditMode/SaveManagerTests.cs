@@ -1,6 +1,8 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Cysharp.Threading.Tasks;
@@ -35,6 +37,17 @@ namespace Framework.Tests
             public int migratedFrom = -1;
             public MigratableSave() { dataVersion = 2; }
             protected override void OnMigrate(int fromVersion) { migratedFrom = fromVersion; }
+        }
+
+        /// <summary>L1 存档测试用的迁移异常样本，用文件异常验证错误分类取决于发生阶段。</summary>
+        [Serializable]
+        private sealed class FailingMigrationSave : SaveData
+        {
+            /// <summary>构造当前版本的默认数据，读取版本 1 时触发迁移。</summary>
+            public FailingMigrationSave() { dataVersion = 2; }
+
+            /// <summary>模拟迁移代码抛错，阻止旧版本数据被当成迁移成功。</summary>
+            protected override void OnMigrate(int fromVersion) => throw new IOException("迁移回调异常");
         }
 
         private sealed class FixedKeyProvider : ISaveKeyProvider
@@ -127,6 +140,271 @@ namespace Framework.Tests
             Assert.AreEqual("", loaded.nickname);
             Assert.AreEqual(0, loaded.coins);
         });
+
+        /// <summary>验证 L1 服务接口能区分首次读取与主档读取成功。</summary>
+        [UnityTest]
+        public IEnumerator 读档状态_无档与主档成功() => UniTask.ToCoroutine(async () =>
+        {
+            ISaveService service = SaveManager.Instance;
+            var missing = await service.LoadWithStatusAsync<MigratableSave>();
+            Assert.AreEqual(SaveLoadStatus.NotFound, missing.Status);
+            Assert.IsNotNull(missing.Data);
+
+            await service.SaveAsync(new MigratableSave { payload = 17 });
+            var loaded = await service.LoadWithStatusAsync<MigratableSave>();
+            Assert.AreEqual(SaveLoadStatus.LoadedPrimary, loaded.Status);
+            Assert.AreEqual(17, loaded.Data.payload);
+        });
+
+        /// <summary>读取时文件或目录刚被移除，两种情况均不得遗留待改名的路径。</summary>
+        [UnityTest]
+        public IEnumerator 打开时文件消失_视作无档() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                foreach (Exception error in new Exception[] { new FileNotFoundException(), new DirectoryNotFoundException() })
+                {
+                    storage.FailNextRead(path, error);
+                    var result = await SaveManager.Instance.LoadWithStatusAsync<MigratableSave>();
+                    Assert.AreEqual(SaveLoadStatus.NotFound, result.Status);
+                }
+                await SaveManager.Instance.SaveAsync(new MigratableSave());
+                Assert.IsFalse(storage.FileExists(path + ".unreadable-1"));
+            }
+        });
+
+        /// <summary>无论 IO 错误发生在哪一份，另一份无效时均允许重试，兼容入口仍给出新实例。</summary>
+        [UnityTest]
+        public IEnumerator 读档状态_任一份IO异常优先于内容无效() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                storage.WriteText(path, "{}");
+                storage.WriteText(path + ".bak", "{}");
+                storage.FailNextRead(path, new IOException());
+                var first = await SaveManager.Instance.LoadWithStatusAsync<MigratableSave>();
+                Assert.AreEqual(SaveLoadStatus.IoError, first.Status);
+                Assert.IsNotNull(first.Data);
+
+                storage.FailNextRead(path + ".bak", new UnauthorizedAccessException());
+                var second = await SaveManager.Instance.LoadWithStatusAsync<MigratableSave>();
+                Assert.AreEqual(SaveLoadStatus.IoError, second.Status);
+                storage.FailNextRead(path, new IOException());
+                Assert.AreEqual(0, (await SaveManager.Instance.LoadAsync<MigratableSave>()).payload);
+            }
+        });
+
+        /// <summary>无效字节可能无法按文本往返，连续写入后仍须逐字节取回两份原件。</summary>
+        [UnityTest]
+        public IEnumerator 两份内容无效_连写两次仍留存原件() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                byte[] primary = { 0xff, 0x00, 0x61 };
+                byte[] backup = { 0x80, 0x62, 0x00 };
+                storage.WriteBytes(path, primary);
+                storage.WriteBytes(path + ".bak", backup);
+
+                var result = await SaveManager.Instance.LoadWithStatusAsync<MigratableSave>();
+                Assert.AreEqual(SaveLoadStatus.InvalidData, result.Status);
+                Assert.AreEqual(0, result.Data.payload);
+                CollectionAssert.AreEqual(primary, storage.ReadBytes(path));
+                CollectionAssert.AreEqual(backup, storage.ReadBytes(path + ".bak"));
+
+                await SaveManager.Instance.SaveAsync(new MigratableSave { payload = 1 });
+                await SaveManager.Instance.SaveAsync(new MigratableSave { payload = 2 });
+                CollectionAssert.AreEqual(primary, storage.ReadBytes(path + ".unreadable-1"));
+                CollectionAssert.AreEqual(backup, storage.ReadBytes(path + ".bak.unreadable-1"));
+                Assert.AreEqual(2, (await SaveManager.Instance.LoadAsync<MigratableSave>()).payload);
+            }
+        });
+
+        /// <summary>两份有效文件都暂时打不开时，兼容入口返回的默认数据连续写入也不能覆盖原件。</summary>
+        [UnityTest]
+        public IEnumerator 两份均遇到IO错误_旧接口连写仍保留原件() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                var manager = SaveManager.Instance;
+                string path = SavePath<MigratableSave>();
+                await manager.SaveAsync(new MigratableSave { payload = 1 });
+                await manager.SaveAsync(new MigratableSave { payload = 2 });
+                byte[] primary = storage.ReadBytes(path);
+                byte[] backup = storage.ReadBytes(path + ".bak");
+
+                storage.FailNextRead(path, new IOException());
+                storage.FailNextRead(path + ".bak", new IOException());
+                var data = await manager.LoadAsync<MigratableSave>();
+                Assert.AreEqual(0, data.payload);
+                await manager.SaveAsync(data);
+                await manager.SaveAsync(data);
+                CollectionAssert.AreEqual(primary, storage.ReadBytes(path + ".unreadable-1"));
+                CollectionAssert.AreEqual(backup, storage.ReadBytes(path + ".bak.unreadable-1"));
+            }
+        });
+
+        /// <summary>主档无效时读备份，留存满额后仍能写入且不破坏最早的原件和可用备份。</summary>
+        [UnityTest]
+        public IEnumerator 仅主档无效_留存最早三份且不覆盖好备份() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                await SaveManager.Instance.SaveAsync(new MigratableSave { payload = 9 });
+                await SaveManager.Instance.SaveAsync(new MigratableSave());
+                byte[] backup = storage.ReadBytes(path + ".bak");
+                for (int i = 1; i <= 5; i++)
+                {
+                    storage.WriteText(path, "无效" + i);
+                    var result = await SaveManager.Instance.LoadWithStatusAsync<MigratableSave>();
+                    Assert.AreEqual(SaveLoadStatus.LoadedBackup, result.Status);
+                    Assert.AreEqual(9, result.Data.payload);
+                    if (i == 4)
+                    {
+                        // 满额时坏主档还在原位，写盘失败后的再次写入也不得用它轮换备份。
+                        var failure = new IOException("无法写盘");
+                        storage.FailNextWrite(failure);
+                        Assert.AreSame(failure, await CaptureAsync(SaveManager.Instance.SaveAsync(result.Data)));
+                    }
+                    await SaveManager.Instance.SaveAsync(result.Data);
+                    CollectionAssert.AreEqual(backup, storage.ReadBytes(path + ".bak"));
+                }
+                for (int i = 1; i <= 3; i++)
+                    Assert.AreEqual("无效" + i, storage.ReadText(path + ".unreadable-" + i));
+                Assert.IsFalse(storage.FileExists(path + ".unreadable-4"));
+                Assert.IsFalse(storage.FileExists(path + ".bak.unreadable-1"));
+            }
+        });
+
+        /// <summary>主档短暂不可读时保留重试机会，重读成功后恢复正常轮换。</summary>
+        [UnityTest]
+        public IEnumerator IO失败后主档重读成功_不产生留存文件() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                await SaveManager.Instance.SaveAsync(new MigratableSave { payload = 7 });
+                byte[] original = storage.ReadBytes(path);
+                storage.WriteText(path + ".bak", "{}");
+                storage.FailNextRead(path, new IOException());
+                var failed = await SaveManager.Instance.LoadWithStatusAsync<MigratableSave>();
+                Assert.AreEqual(SaveLoadStatus.IoError, failed.Status);
+                Assert.AreEqual(7, (await SaveManager.Instance.LoadAsync<MigratableSave>()).payload);
+
+                await SaveManager.Instance.SaveAsync(new MigratableSave());
+                CollectionAssert.AreEqual(original, storage.ReadBytes(path + ".bak"));
+                Assert.IsFalse(storage.FileExists(path + ".unreadable-1"));
+                Assert.IsFalse(storage.FileExists(path + ".bak.unreadable-1"));
+            }
+        });
+
+        /// <summary>验证任一改名失败都中止写盘，下一次写入仍会先留存原件。</summary>
+        [UnityTest]
+        public IEnumerator 留存改名失败_抛出且两份原件未动() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                storage.WriteText(path, "原主档");
+                storage.WriteText(path + ".bak", "原备份");
+                var data = await SaveManager.Instance.LoadAsync<MigratableSave>();
+                Assert.AreEqual(0, data.payload);
+                foreach (string source in new[] { path, path + ".bak" })
+                {
+                    var failure = new IOException("无法改名");
+                    storage.FailNextMove(source, failure);
+                    Assert.AreSame(failure, await CaptureAsync(SaveManager.Instance.SaveAsync(data)));
+                    Assert.AreEqual("原主档", storage.ReadText(path));
+                    Assert.AreEqual("原备份", storage.ReadText(path + ".bak"));
+                }
+                await SaveManager.Instance.SaveAsync(data);
+                Assert.AreEqual("原主档", storage.ReadText(path + ".unreadable-1"));
+                Assert.AreEqual("原备份", storage.ReadText(path + ".bak.unreadable-1"));
+            }
+        });
+
+        /// <summary>登记后原件被外部移除时没有可留存的内容，写档须照常成功，不能一直报找不到文件。</summary>
+        [UnityTest]
+        public IEnumerator 待留存原件被外部移除_仍能写档() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                string path = SavePath<MigratableSave>();
+                storage.WriteText(path, "{}");
+                storage.WriteText(path + ".bak", "{}");
+                await SaveManager.Instance.LoadAsync<MigratableSave>();
+                Assert.IsTrue(storage.TryDeleteFile(path));
+                Assert.IsTrue(storage.TryDeleteFile(path + ".bak"));
+
+                await SaveManager.Instance.SaveAsync(new MigratableSave { payload = 3 });
+                Assert.AreEqual(3, (await SaveManager.Instance.LoadAsync<MigratableSave>()).payload);
+                Assert.IsFalse(storage.FileExists(path + ".unreadable-1"));
+            }
+        });
+
+        /// <summary>所有删除入口都在沙盒内验证，清除留存文件和等待下一次写入的标记。</summary>
+        [UnityTest]
+        public IEnumerator 删除存档_清除留存文件和标记() => UniTask.ToCoroutine(async () =>
+        {
+            using (var storage = new GatedSaveStorage())
+            {
+                var manager = SaveManager.Instance;
+                string path = SavePath<MigratableSave>();
+                foreach (Action delete in new Action[]
+                         { () => manager.DeleteSave<MigratableSave>(), manager.DeleteCurrentUserSaves, manager.DeleteAllSaves })
+                {
+                    storage.WriteText(path, "{}");
+                    storage.WriteText(path + ".bak", "{}");
+                    await manager.LoadAsync<MigratableSave>();
+                    await manager.SaveAsync(new MigratableSave());
+                    Assert.IsTrue(storage.FileExists(path + ".unreadable-1"));
+                    Assert.IsTrue(storage.FileExists(path + ".bak.unreadable-1"));
+
+                    storage.WriteText(path, "{}");
+                    storage.WriteText(path + ".bak", "{}");
+                    await manager.LoadAsync<MigratableSave>();
+                    delete();
+                    Assert.IsFalse(storage.FileExists(path + ".unreadable-1"));
+                    Assert.IsFalse(storage.FileExists(path + ".bak.unreadable-1"));
+                    await manager.SaveAsync(new MigratableSave());
+                    Assert.IsFalse(storage.FileExists(path + ".unreadable-1"));
+                    Assert.IsFalse(storage.FileExists(path + ".bak.unreadable-1"));
+                }
+            }
+        });
+
+        /// <summary>迁移回调异常需保留诊断与原始文件，不能按存储错误重试。</summary>
+        [UnityTest]
+        public IEnumerator 迁移抛出IO异常_记录错误并按无效内容留存() => UniTask.ToCoroutine(async () =>
+        {
+            await SaveManager.Instance.SaveAsync(new FailingMigrationSave { dataVersion = 1 });
+            string path = SavePath<FailingMigrationSave>();
+            byte[] original = File.ReadAllBytes(path);
+            LogAssert.Expect(LogType.Error, new Regex("存档迁移失败.*迁移回调异常"));
+            var result = await SaveManager.Instance.LoadWithStatusAsync<FailingMigrationSave>();
+            Assert.AreEqual(SaveLoadStatus.InvalidData, result.Status);
+            Assert.AreEqual(2, result.Data.dataVersion);
+            await SaveManager.Instance.SaveAsync(result.Data);
+            CollectionAssert.AreEqual(original, File.ReadAllBytes(path + ".unreadable-1"));
+        });
+
+        /// <summary>两个解密入口在拆分 IV 和分组前拒绝长度无效的输入。</summary>
+        [TestCase(0)]
+        [TestCase(15)]
+        [TestCase(16)]
+        [TestCase(17)]
+        [TestCase(31)]
+        [TestCase(33)]
+        public void 密文长度无效_抛出加密异常(int length)
+        {
+            var bytes = new byte[length];
+            var keys = AesHelper.GetKeys(AesHelper.Purpose.Save);
+            Assert.Throws<CryptographicException>(() => AesHelper.Decrypt(keys, bytes));
+            Assert.Throws<CryptographicException>(() => AesHelper.Decrypt(AesHelper.Purpose.Save, bytes));
+        }
 
         [UnityTest]
         public IEnumerator 落盘为密文_不含明文字段() => UniTask.ToCoroutine(async () =>
@@ -419,6 +697,9 @@ namespace Framework.Tests
         {
             using (var storage = new GatedSaveStorage())
             {
+                // 让第一笔写入先留存失败的主档，删除须同时清掉留存文件和正在写入的新档。
+                storage.WriteText(SavePath<ProfileSave>(), "{}");
+                await SaveManager.Instance.LoadAsync<ProfileSave>();
                 storage.GateNextWrite();
                 UniTask writing = SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "ghost", coins = 9 });
                 storage.WaitUntilGated();
@@ -553,6 +834,9 @@ namespace Framework.Tests
             private bool _gateWrite;
             private bool _gateRead;
             private Exception _writeFailure;
+            private readonly Dictionary<string, Exception> _readFailures = new Dictionary<string, Exception>();
+            private string _moveFailurePath;
+            private Exception _moveFailure;
             private volatile bool _insideGate;
 
             /// <summary>删目录是否发生在读/写被卡住期间。</summary>
@@ -572,6 +856,16 @@ namespace Framework.Tests
 
             /// <summary>让下一次写档直接抛出指定异常，不卡住。</summary>
             public void FailNextWrite(Exception failure) => _writeFailure = failure;
+
+            /// <summary>仅拦截指定文件的下一次打开，便于独立验证主档和备份的读取错误。</summary>
+            public void FailNextRead(string path, Exception failure) => _readFailures[path] = failure;
+
+            /// <summary>在指定源文件下一次改名前抛错，其他移动仍由沙盒执行。</summary>
+            public void FailNextMove(string sourcePath, Exception failure)
+            {
+                _moveFailurePath = sourcePath;
+                _moveFailure = failure;
+            }
 
             /// <summary>阻塞到读/写已进入卡点，保证随后的删除落在 IO 中途。</summary>
             public void WaitUntilGated()
@@ -599,8 +893,14 @@ namespace Framework.Tests
                 _inner.AtomicWriteText(path, content, Map(backupPath));
             }
 
+            /// <summary>在实际读取前触发指定路径的异常，或在打开文件后等待删除。</summary>
             public string ReadText(string path)
             {
+                if (_readFailures.TryGetValue(path, out Exception failure))
+                {
+                    _readFailures.Remove(path);
+                    throw failure;
+                }
                 path = Map(path);
                 if (_gateRead)
                 {
@@ -643,8 +943,16 @@ namespace Framework.Tests
             public void WriteBytes(string path, byte[] bytes) => _inner.WriteBytes(Map(path), bytes);
             public void AppendText(string path, string content) => _inner.AppendText(Map(path), content);
             public void AppendBytes(string path, byte[] bytes) => _inner.AppendBytes(Map(path), bytes);
+            /// <summary>改名失败时不改动源和目标，正常移动始终限定在沙盒内。</summary>
             public void MoveFile(string sourcePath, string destinationPath)
-                => _inner.MoveFile(Map(sourcePath), Map(destinationPath));
+            {
+                if (sourcePath == _moveFailurePath)
+                {
+                    _moveFailurePath = null;
+                    throw _moveFailure;
+                }
+                _inner.MoveFile(Map(sourcePath), Map(destinationPath));
+            }
             public void DeleteFile(string path) => _inner.DeleteFile(Map(path));
             public bool TryDeleteFile(string path) => _inner.TryDeleteFile(Map(path));
             public long GetFileSize(string path) => _inner.GetFileSize(Map(path));

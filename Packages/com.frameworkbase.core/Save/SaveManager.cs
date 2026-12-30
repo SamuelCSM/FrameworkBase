@@ -13,31 +13,15 @@ using Framework.Storage;
 namespace Framework.Save
 {
     /// <summary>
-    /// 本地存档管理器（单例）
-    ///
-    /// ── 账号隔离 ──────────────────────────────────────────────────────────
-    /// 登录成功后调用一次 SetCurrentUser，后续所有存档自动隔离到该账号目录：
-    ///   SaveManager.Instance.SetCurrentUser("10001");
-    ///   → 存档路径：saves/u_10001/PlayerData_0.sav
-    ///
-    /// 未调用 SetCurrentUser 时走 guest 目录：saves/guest/
-    /// 账号切换时再次调用 SetCurrentUser，自动切换到新账号目录。
-    ///
-    /// ── 每种类型独立文件，互不干扰 ───────────────────────────────────────
-    ///   PlayerData   slot 0 → saves/u_10001/PlayerData_0.sav
-    ///   ActivityData slot 0 → saves/u_10001/ActivityData_0.sav
-    ///
-    /// ── 存档 ──────────────────────────────────────────────────────────────
-    ///   await SaveManager.Instance.SaveAsync(myData);
-    ///   SaveManager.Instance.Save(myData);              // 不阻塞（Forget）
-    ///
-    /// ── 读档 ──────────────────────────────────────────────────────────────
-    ///   var data = await SaveManager.Instance.LoadAsync<PlayerData>();
-    ///   // 无存档时返回 new PlayerData()，不抛异常
-    ///
-    /// ── PlayerPrefs 轻量设置（全局，不区分账号）──────────────────────────
-    ///   SaveManager.Instance.SetPref(PlayerSettings.MusicOn, true);
-    ///   bool on = SaveManager.Instance.GetPref(PlayerSettings.MusicOn, defaultValue: true);
+    /// L1 本地存档管理器，按账号、类型和槽位隔离读写，管理备份和失败文件的留存。
+    /// <para>
+    /// 默认使用访客目录。登录后用 <see cref="SetCurrentUser"/> 切换账号，退出时调用 <see cref="ClearCurrentUser"/>。
+    /// 轻量偏好由全局 <see cref="PlayerPrefs"/> 保存，不随账号切换。
+    /// </para>
+    /// <para>
+    /// 需要判断数据来源或是否重试时使用 <see cref="LoadWithStatusAsync{T}"/>。
+    /// <see cref="LoadAsync{T}"/> 只返回数据，无档或读取失败时返回新实例。
+    /// </para>
     /// </summary>
     public class SaveManager : Singleton<SaveManager>, ISaveService
     {
@@ -80,6 +64,11 @@ namespace Framework.Save
         /// </para>
         /// </summary>
         private readonly ReaderWriterLockSlim _saveIoLock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
+
+        // 见 ADR-022。主档和备份按各自完整路径登记，不依赖读写结束后就回收的档案锁条目。
+        // 不同档案可并行操作，仅在访问集合时锁住集合，绝不在集合锁内做 IO。
+        private readonly HashSet<string> _pendingPreservation = new HashSet<string>(StringComparer.Ordinal);
+        private const int MaxPreservedCopies = 3;
 
         /// <summary>单次在途写档的作废跟踪令牌，绑定该次写入所属账号与目标主档路径。</summary>
         private sealed class InFlightSaveToken
@@ -331,8 +320,7 @@ namespace Framework.Save
         private string SlotPath<T>(int slot) where T : SaveData
             => Path.Combine(UserDir, SlotFileName<T>(slot));
 
-        private string BackupPath<T>(int slot) where T : SaveData
-            => Path.Combine(UserDir, SlotFileName<T>(slot) + ".bak");
+        private static string BackupPath(string savePath) => savePath + ".bak";
 
 #if UNITY_INCLUDE_TESTS
         /// <summary>
@@ -348,15 +336,16 @@ namespace Framework.Save
         // ── 写档 ─────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// 异步写档（推荐）。
-        /// 流程：JSON 序列化 → AES-128 加密 → HMAC-SHA256 完整性签名 → 原子写入（.tmp → rename）→ 备份旧档。
+        /// 在主线程发起写档。加密签名后先留存读档失败的文件，再备份可用的旧主档并替换主档。
         /// </summary>
+        /// <exception cref="IOException">未被删除作废的写入在留存或落盘时发生 IO 错误。</exception>
+        /// <exception cref="UnauthorizedAccessException">没有留存或写入权限。</exception>
         public async UniTask SaveAsync<T>(T data, int slot = 0) where T : SaveData
         {
             string userId     = _currentUserId;
-            string savePath   = SlotPath<T>(slot);
-            string backupPath = BackupPath<T>(slot);
             string userDir    = UserDir; // 捕获当前账号目录，避免线程池上重算依赖 _currentUserId
+            string savePath   = SlotPath<T>(slot);
+            string backupPath = BackupPath(savePath);
 
             // 登记本次在途写档令牌：后续仅当匹配作用域（同路径 / 同账号 / 全设备）发生删除时才作废本次写入。
             InFlightSaveToken saveToken = RegisterInFlightSave(userId, savePath);
@@ -424,8 +413,12 @@ namespace Framework.Save
             {
                 if (IsSaveInvalidated(token)) return false;
 
-                FileStorages.Shared.EnsureDirectory(userDir);
-                FileStorages.Shared.AtomicWriteText(token.SavePath, envelopeJson, backupPath);
+                var storage = FileStorages.Shared;
+                storage.EnsureDirectory(userDir);
+                // 档案锁和共享 IO 锁覆盖留存及落盘，删除无法插在改名与写入之间。
+                bool skipBackup = PreserveUnreadableFiles(storage, token.SavePath, backupPath);
+                storage.AtomicWriteText(token.SavePath, envelopeJson, skipBackup ? null : backupPath);
+                if (skipBackup) ClearPendingPreservation(token.SavePath);
                 return true;
             }
             // 目标存档已被要求删除，写不进去与"取消"等价；令牌未作废时过滤器不命中，真实 IO 错误交给调用方。
@@ -440,6 +433,72 @@ namespace Framework.Save
         }
 
         /// <summary>
+        /// 持有档案锁与共享 IO 锁时调用。任一改名失败都要阻止后续写入，并为下次写入保留标记。
+        /// </summary>
+        /// <returns>主档不可用时返回 true，即使留存已满也不能用它覆盖好备份。</returns>
+        private bool PreserveUnreadableFiles(IFileStorage storage, string savePath, string backupPath)
+        {
+            bool preservePrimary, preserveBackup;
+            lock (_pendingPreservation)
+            {
+                preservePrimary = _pendingPreservation.Contains(savePath);
+                preserveBackup = _pendingPreservation.Contains(backupPath);
+            }
+            if (!preservePrimary && !preserveBackup) return false;
+
+            string movedPrimary = preservePrimary ? PreserveFile(storage, savePath) : null;
+            try
+            {
+                if (preserveBackup) PreserveFile(storage, backupPath);
+            }
+            catch
+            {
+                // 第二次改名失败时还原主档，确保调用方仍能原地重试读取两份文件。
+                if (movedPrimary != null) storage.MoveFile(movedPrimary, savePath);
+                throw;
+            }
+
+            // 已移走的文件不会再参与轮换。满额时坏主档仍在原位，必须等新档写成才撤销它的标记。
+            if (movedPrimary != null) ClearPendingPreservation(savePath);
+            if (preserveBackup) ClearPendingPreservation(backupPath);
+            return preservePrimary;
+        }
+
+        /// <summary>在同目录中使用第一个空位。满额或原件已不存在时返回 null，已有留存文件不参与轮换。</summary>
+        private static string PreserveFile(IFileStorage storage, string path)
+        {
+            for (int i = 1; i <= MaxPreservedCopies; i++)
+            {
+                string destination = PreservedPath(path, i);
+                // MoveFile 会覆盖目标，因此查找空位与改名必须由同一把档案锁串行化。
+                if (storage.FileExists(destination)) continue;
+                try
+                {
+                    storage.MoveFile(path, destination);
+                }
+                catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
+                {
+                    // 登记之后被外部移除，已无原件可留。继续抛出会让本次运行内的写档一直失败。
+                    return null;
+                }
+                return destination;
+            }
+            return null;
+        }
+
+        private static string PreservedPath(string path, int index) => $"{path}.unreadable-{index}";
+
+        /// <summary>撤销指定文件的标记。主档可用或删除整档时，连同备份一起清除。</summary>
+        private void ClearPendingPreservation(string path, string backupPath = null)
+        {
+            lock (_pendingPreservation)
+            {
+                _pendingPreservation.Remove(path);
+                if (backupPath != null) _pendingPreservation.Remove(backupPath);
+            }
+        }
+
+        /// <summary>
         /// 同步触发写档（内部 Forget，不阻塞调用方）。
         /// 关键档口（关卡结束、充值等）推荐 await SaveAsync 确保写入完成。
         /// </summary>
@@ -449,25 +508,31 @@ namespace Framework.Save
         // ── 读档 ─────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// 异步读档。主档损坏自动 fallback 备份；两者都失败返回 new T()。
-        /// 读取后自动执行版本迁移（SaveData.OnMigrate）。须在主线程调用。
+        /// 在主线程发起读取，优先主档，其次备份。无档或读取失败时返回新实例。
+        /// 需要决定是否重试时请使用 <see cref="LoadWithStatusAsync{T}"/>。
         /// </summary>
         public async UniTask<T> LoadAsync<T>(int slot = 0) where T : SaveData, new()
-        {
-            var savePath   = SlotPath<T>(slot);
-            var backupPath = BackupPath<T>(slot);
-            var userId     = _currentUserId;
+            => (await LoadWithStatusAsync<T>(slot)).Data;
 
-            // 解密在线程池进行，密钥在此取好再传过去：设备标识只能在主线程读取，
-            // 留到线程池里派生会抛异常，被当成坏档而返回默认值，下一次写档就会盖掉玩家的数据。
+        /// <summary>
+        /// 在主线程发起读取，自动迁移可用的数据。读档不改动文件，读取失败的文件在下次写入前留存。
+        /// 主档重读成功时清除整个槽位的待留存标记。重试时机由调用方决定。
+        /// </summary>
+        /// <returns>数据及 <see cref="SaveLoadStatus"/>，无档或读取失败时数据为新实例。</returns>
+        public async UniTask<SaveLoadResult<T>> LoadWithStatusAsync<T>(int slot = 0) where T : SaveData, new()
+        {
+            string savePath = SlotPath<T>(slot);
+            string userId = _currentUserId;
+
+            // 设备标识只能在主线程读取，解密所需的密钥须在线程切换前取得。
             AesHelper.DerivedKeys keys = AesHelper.GetKeys(AesHelper.Purpose.Save);
 
-            // 与同档案的写入互斥，避免读到写入过程中的中间态（删主档到 Move 之间的空窗）
+            // 同档案的写入必须等待读取、迁移和留存标记更新全部完成。
             FileLockEntry fileLock = AcquireFileLock(savePath);
             await fileLock.Semaphore.WaitAsync();
             try
             {
-                return await UniTask.RunOnThreadPool(() => LoadInternal<T>(slot, savePath, backupPath, userId, keys));
+                return await UniTask.RunOnThreadPool(() => LoadInternal<T>(slot, savePath, userId, keys));
             }
             finally
             {
@@ -475,62 +540,90 @@ namespace Framework.Save
             }
         }
 
-        private T LoadInternal<T>(int slot, string savePath, string backupPath, string userId, AesHelper.DerivedKeys keys)
+        /// <summary>在线程池持有档案锁时依次尝试主档和备份。只有文件读取阶段的 IO 异常可以重试。</summary>
+        private SaveLoadResult<T> LoadInternal<T>(int slot, string savePath, string userId, AesHelper.DerivedKeys keys)
             where T : SaveData, new()
         {
-            var paths = new[] { savePath, backupPath };
-
-            foreach (var path in paths)
+            string backupPath = BackupPath(savePath);
+            var failure = SaveLoadStatus.NotFound;
+            foreach (string path in new[] { savePath, backupPath })
             {
+                string raw;
                 try
                 {
-                    if (!TryReadSaveFile(path, out string raw)) continue;
-
-                    var envelope = JsonSerializers.Shared.FromJson<SaveEnvelope>(raw);
-
-                    var encrypted = Convert.FromBase64String(envelope.d);
-
-                    if (!VerifyIntegrity(keys, encrypted, envelope, userId, typeof(T).FullName, slot))
-                        throw new InvalidDataException("完整性校验失败 — 文件可能被篡改、损坏或来自其它账号/槽位");
-
-                    var json   = AesHelper.Decrypt(keys, encrypted);
-                    var result = JsonSerializers.Shared.FromJson<T>(json);
-
-                    // 代码当前版本取自全新实例的字段初始值（不会被上面的反序列化覆盖），
-                    // 与磁盘封包版本 envelope.v 比较决定是否迁移；迁移后 result.dataVersion 归位到当前版本。
-                    int currentVersion = new T().dataVersion;
-                    result.RunMigrationFrom(envelope.v, currentVersion);
-
-                    GameLog.Log($"[SaveManager] 读档成功 user={userId} type={typeof(T).Name} slot={slot} v{envelope.v}→{result.dataVersion}");
-                    return result;
+                    raw = ReadSaveFile(path);
                 }
-                catch (CryptographicException e)
+                catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
                 {
-                    GameLog.Warning($"[SaveManager] 解密失败 ({path}): {e.Message}");
+                    // 包括检查存在后文件或父目录恰被删除的情况，不能让不存在的源文件阻止下次写入。
+                    ClearPendingPreservation(path);
+                    continue;
                 }
                 catch (Exception e)
                 {
-                    GameLog.Warning($"[SaveManager] 读档失败 ({path}): {e.Message}，尝试备份...");
+                    // 存储实现也可能在读取文本时解码失败，仍须尝试备份。
+                    if (e is IOException || e is UnauthorizedAccessException)
+                        failure = SaveLoadStatus.IoError;
+                    else if (failure != SaveLoadStatus.IoError)
+                        failure = SaveLoadStatus.InvalidData;
+                    GameLog.Warning($"[SaveManager] 读取存档失败 ({path}): {e.Message}");
+                    continue;
                 }
+
+                // 任一份成功即返回。两份都失败时，任一 IO 错误优先于内容无效，只有都缺失才算无档。
+                if (failure != SaveLoadStatus.IoError) failure = SaveLoadStatus.InvalidData;
+                SaveEnvelope envelope;
+                T result;
+                try
+                {
+                    envelope = JsonSerializers.Shared.FromJson<SaveEnvelope>(raw);
+                    if (envelope == null) throw new InvalidDataException("存档封包为空");
+                    var encrypted = Convert.FromBase64String(envelope.d);
+                    if (!VerifyIntegrity(keys, encrypted, envelope, userId, typeof(T).FullName, slot))
+                        throw new InvalidDataException("完整性校验失败");
+
+                    var json = AesHelper.Decrypt(keys, encrypted);
+                    result = JsonSerializers.Shared.FromJson<T>(json);
+                    if (result == null) throw new InvalidDataException("存档数据为空");
+                }
+                catch (Exception e)
+                {
+                    GameLog.Warning($"[SaveManager] 存档内容无效 ({path}): {e.Message}");
+                    continue;
+                }
+
+                try
+                {
+                    // 当前版本取自新实例，反序列化后的字段已被磁盘版本覆盖。
+                    result.RunMigrationFrom(envelope.v, new T().dataVersion);
+                }
+                catch (Exception e)
+                {
+                    // 回调抛出的异常即使是 IOException 也属于迁移代码错误，保留堆栈便于定位。
+                    GameLog.Error($"[SaveManager] 存档迁移失败 ({path}) v{envelope.v}: {e}");
+                    continue;
+                }
+
+                bool primary = path == savePath;
+                ClearPendingPreservation(path, primary ? backupPath : null);
+
+                GameLog.Log($"[SaveManager] 读档成功 user={userId} type={typeof(T).Name} slot={slot} v{envelope.v}→{result.dataVersion}");
+                return new SaveLoadResult<T>(result, primary ? SaveLoadStatus.LoadedPrimary : SaveLoadStatus.LoadedBackup);
             }
 
-            GameLog.Log($"[SaveManager] 无有效存档 user={userId} type={typeof(T).Name} slot={slot}，使用默认值");
-            return new T();
+            return new SaveLoadResult<T>(new T(), failure);
         }
 
-        /// <summary>
-        /// 在共享 IO 锁内读出存档文本，由线程池调用。解密与迁移回调留在锁外，不拖长删除方的等待。
-        /// </summary>
-        /// <param name="path">主档或备份档路径。</param>
-        /// <param name="raw">文件内容；文件不存在时为 null。</param>
-        /// <returns>文件存在返回 true。</returns>
-        private bool TryReadSaveFile(string path, out string raw)
+        /// <summary>在线程池共享 IO 锁内预登记并读取，解密和迁移留在锁外，避免删除等待回调。</summary>
+        private string ReadSaveFile(string path)
         {
             _saveIoLock.EnterReadLock();
             try
             {
-                raw = FileStorages.Shared.FileExists(path) ? FileStorages.Shared.ReadText(path) : null;
-                return raw != null;
+                // 在删除能取得独占锁前登记。锁外只会撤销标记，删除期间完成的解析或迁移不会复活标记。
+                lock (_pendingPreservation) _pendingPreservation.Add(path);
+                // 直接打开文件，避免 File.Exists 将访问受限等 IO 错误也报告成不存在。
+                return FileStorages.Shared.ReadText(path);
             }
             finally
             {
@@ -593,7 +686,7 @@ namespace Framework.Save
         // 主线程至多等待已经开始的磁盘操作，删除接口得以保持同步语义。
 
         /// <summary>独占 IO 锁后同步执行删除。调用前须已作废匹配作用域的在途写入。</summary>
-        /// <param name="delete">只做文件删除的同步操作，不得再读写存档或等待异步任务。</param>
+        /// <param name="delete">同步删除文件和对应的留存标记，不得再读写存档或等待异步任务。</param>
         private void DeleteExclusively(Action delete)
         {
             _saveIoLock.EnterWriteLock();
@@ -608,41 +701,61 @@ namespace Framework.Save
         }
 
         /// <summary>
-        /// 删除当前账号指定类型 + 槽位的存档（包括备份）。
+        /// 删除当前账号指定类型和槽位的主档、备份及留存文件。
         /// 仅作废目标主档路径对应的在途写入，不影响同账号其他类型或其他槽位的并发写档。
         /// </summary>
         public void DeleteSave<T>(int slot = 0) where T : SaveData
         {
             string targetPath = SlotPath<T>(slot);
             InvalidateInFlightSavesByPath(targetPath);
-            string backupPath = BackupPath<T>(slot);
+            string backupPath = BackupPath(targetPath);
             DeleteExclusively(() =>
             {
-                FileStorages.Shared.TryDeleteFile(targetPath);
-                FileStorages.Shared.TryDeleteFile(backupPath);
+                DeleteFileAndCopies(targetPath);
+                DeleteFileAndCopies(backupPath);
+                ClearPendingPreservation(targetPath, backupPath);
             });
             GameLog.Log($"[SaveManager] 已删除存档 user={_currentUserId} type={typeof(T).Name} slot={slot}");
         }
 
+        /// <summary>持有独占 IO 锁时按文件名清理单档，主文件缺失时仍须遍历所有留存位置。</summary>
+        private static void DeleteFileAndCopies(string path)
+        {
+            FileStorages.Shared.TryDeleteFile(path);
+            for (int i = 1; i <= MaxPreservedCopies; i++)
+                FileStorages.Shared.TryDeleteFile(PreservedPath(path, i));
+        }
+
         /// <summary>
-        /// 删除当前账号的全部存档（保留其他账号数据）。仅作废当前账号下的在途写入。
+        /// 删除当前账号的全部存档及留存文件。仅作废当前账号下的在途写入。
         /// </summary>
         public void DeleteCurrentUserSaves()
         {
             InvalidateInFlightSavesByUser(_currentUserId);
             string userDir = UserDir;
-            DeleteExclusively(() => FileStorages.Shared.DeleteDirectory(userDir, recursive: true));
+            DeleteExclusively(() =>
+            {
+                FileStorages.Shared.DeleteDirectory(userDir, recursive: true);
+                // 加上路径分隔符，避免误清目录名前缀相同的其他账号。
+                string prefix = userDir + Path.DirectorySeparatorChar;
+                lock (_pendingPreservation)
+                    _pendingPreservation.RemoveWhere(path => path.StartsWith(prefix, StringComparison.Ordinal));
+            });
             GameLog.Log($"[SaveManager] 已删除账号 {_currentUserId} 的全部存档");
         }
 
         /// <summary>
-        /// 删除本设备所有账号的全部存档（慎用）。作废当前全部账号的在途写入。
+        /// 删除本设备所有账号的全部存档及留存文件（慎用）。作废当前全部账号的在途写入。
         /// </summary>
         public void DeleteAllSaves()
         {
             InvalidateAllInFlightSaves();
             var root = Path.Combine(Application.persistentDataPath, "saves");
-            DeleteExclusively(() => FileStorages.Shared.DeleteDirectory(root, recursive: true));
+            DeleteExclusively(() =>
+            {
+                FileStorages.Shared.DeleteDirectory(root, recursive: true);
+                lock (_pendingPreservation) _pendingPreservation.Clear();
+            });
             GameLog.Log("[SaveManager] 已删除全设备所有存档");
         }
 
