@@ -13,6 +13,9 @@
 
 ### 修复
 
+- **读档失败后连续写入会覆盖原件**（ADR-022）。`SaveManager` 与 `ISaveService` 新增 `LoadWithStatusAsync<T>`，
+  可区分无档、主档成功、备份成功、IO 错误和内容无效。`LoadAsync<T>` 保留默认实例行为。
+  下次写入前按原路径各留存最早三份读取失败的文件，坏主档不再覆盖可用备份。包外的接口实现需补充新方法。
 - **热更代码装入之后启动失败，点"重试"必然再次失败**（ADR-021）：HybridCLR 拒绝再次装入同名程序集，且此时内容已回滚、业务入口可能已注册一半。
   现在程序集读不到仍可重试；代码已装入则只留退出按钮并提示重新打开（`#1_launch_restart_required`，缺配表行时用内联中文），
   `LaunchFlow.RunAsync` 返回新增的 `LaunchFlowOutcome.BlockedOnRestart`；确认提交写盘失败时重试只补完提交，不再启动一遍业务。

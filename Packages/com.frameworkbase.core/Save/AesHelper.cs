@@ -168,6 +168,7 @@ namespace Framework.Save
         /// <param name="purpose">用途域标签，须与加密时一致，否则解不开。</param>
         /// <param name="ivAndCipher">IV 前置的密文字节。</param>
         /// <returns>解密后的明文。</returns>
+        /// <exception cref="CryptographicException">输入缺少 IV、密文分组不完整或解密失败。</exception>
         public static string Decrypt(string purpose, byte[] ivAndCipher)
             => Decrypt(GetKeys(purpose), ivAndCipher);
 
@@ -175,10 +176,12 @@ namespace Framework.Save
         /// <param name="keys">由 <see cref="GetKeys"/> 取得的子密钥。</param>
         /// <param name="ivAndCipher">IV 前置的密文字节。</param>
         /// <returns>解密后的明文。</returns>
+        /// <exception cref="CryptographicException">输入缺少 IV、密文分组不完整或解密失败。</exception>
         internal static string Decrypt(DerivedKeys keys, byte[] ivAndCipher)
         {
-            if (ivAndCipher == null || ivAndCipher.Length <= IvBytes)
-                throw new CryptographicException("Cipher data too short");
+            // CBC 的 IV 与分组等长，PKCS7 即使加密空串也会生成至少一个完整分组。
+            if (ivAndCipher == null || ivAndCipher.Length <= IvBytes || ivAndCipher.Length % IvBytes != 0)
+                throw new CryptographicException("密文须包含完整的 IV 和至少一个完整的 AES 分组");
 
             var iv     = new byte[IvBytes];
             var cipher = new byte[ivAndCipher.Length - IvBytes];

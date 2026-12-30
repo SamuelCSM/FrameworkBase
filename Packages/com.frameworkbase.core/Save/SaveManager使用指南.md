@@ -25,12 +25,10 @@ SaveManager.Instance.SetCurrentUser("10001");
 
 // 之后所有存取自动走账号目录
 await SaveManager.Instance.SaveAsync(playerData);
-// → saves/u_10001/PlayerData_0.sav
 
 // 切换账号
 SaveManager.Instance.SetCurrentUser("20002");
 await SaveManager.Instance.LoadAsync<PlayerData>();
-// → saves/u_20002/PlayerData_0.sav（读的是另一个账号的数据）
 
 // 退出登录，切回 guest 目录
 SaveManager.Instance.ClearCurrentUser();
@@ -82,13 +80,38 @@ SaveManager.Instance.Save(data);
 
 ### 3. 读档
 
+从主线程调用 `SaveManager` 或 `ISaveService` 的 `LoadWithStatusAsync<T>`。先检查 `Status`，再决定是否使用 `Data`。
+
 ```csharp
-// 无存档时自动返回 new PlayerData()，不会抛异常
-var data = await SaveManager.Instance.LoadAsync<PlayerData>();
+var result = await SaveManager.Instance.LoadWithStatusAsync<PlayerData>();
+if (result.Status == SaveLoadStatus.IoError || result.Status == SaveLoadStatus.InvalidData)
+{
+    // 暂停写入默认数据，由调用方决定后续处理。
+    return;
+}
+var data = result.Data;
+```
 
-Debug.Log($"昵称: {data.nickname}, 等级: {data.level}");
+| `SaveLoadStatus` | `Data` 的来源 |
+|---|---|
+| `NotFound` | 主档和备份都不存在，返回新实例 |
+| `LoadedPrimary` | 主档读取成功 |
+| `LoadedBackup` | 主档缺失或读取失败，读取备份成功 |
+| `IoError` | 没有读到可用数据，至少一份发生 IO 异常，返回新实例，可稍后重试 |
+| `InvalidData` | 没有读到可用数据，解析、校验、解密或迁移失败，返回新实例 |
 
-// 多档位
+先读主档，再尝试备份。两份都没读成功时，IO 异常优先于内容无效。打开时文件或目录已消失按缺失处理。
+框架不会自动重试。只需要数据时可调用 `LoadAsync<T>`，它直接返回同一次读取的 `Data`。
+
+**失败文件的留存**
+
+读档不改动文件。管理器按完整路径在内存中记录读取失败的文件，重读主档成功会撤销该档的全部标记。
+下次写入前，失败的主档和备份分别在同目录改名为 `<原文件名>.unreadable-1` 至 `.unreadable-3`。
+每个原文件名只保留最早三份。满额后仍可写入，坏主档不会覆盖可用的备份。
+改名失败时 `SaveAsync` 抛出异常并停止写入。留存文件不参与自动读档。
+
+```csharp
+// 无档或读取失败时返回新实例
 var slot1 = await SaveManager.Instance.LoadAsync<PlayerData>(slot: 1);
 ```
 
@@ -97,14 +120,15 @@ var slot1 = await SaveManager.Instance.LoadAsync<PlayerData>(slot: 1);
 ### 4. 检查 / 删除存档
 
 ```csharp
-// 是否存在存档
-if (SaveManager.Instance.HasSave())
+// 只检查主档是否存在
+if (SaveManager.Instance.HasSave<PlayerData>())
 {
     Debug.Log("有存档");
 }
 
-// 删除指定槽位（同时删除备份）
-SaveManager.Instance.DeleteSave(slot: 0);
+// 各删除入口同时清除对应范围的备份、留存文件和待留存标记
+SaveManager.Instance.DeleteSave<PlayerData>(slot: 0);
+SaveManager.Instance.DeleteCurrentUserSaves();
 
 // 删除全部存档
 SaveManager.Instance.DeleteAllSaves();
@@ -177,7 +201,8 @@ public class PlayerData : SaveData
 }
 ```
 
-`SaveManager` 在读档后自动调用 `TryMigrate`，无需手动触发。
+`SaveManager` 通过 `RunMigrationFrom` 在读取旧版本时调用 `OnMigrate`。回调抛出异常时记录 Error 和堆栈，
+该文件按内容无效处理并标记待留存。主档迁移失败时仍会尝试备份。
 
 ---
 
@@ -191,7 +216,7 @@ public class PlayerData : SaveData
 | **可插拔密钥来源** | 主密钥种子由 `ISaveKeyProvider` 提供，默认 `DeviceSaveKeyProvider`（绑定设备）。上云/跨设备时注入账号或服务端下发密钥的实现即可 |
 | **项目级域分隔 Salt** | `SaveManager.Instance.SetSaveSalt("com.yourcompany.yourgame")`，须早于第一次读写存档。**正式项目必设**——默认种子是设备 ID，同一台设备上两个 FrameworkBase 产品的种子完全相同，全靠 Salt 分开派生密钥；不设则沿用框架兜底值，兄弟产品会派生出同一把存档密钥 |
 | **原子写入** | 先写 `.tmp` 再重命名，防止写到一半崩溃导致存档损坏 |
-| **自动备份** | 每次写档前把旧档备份为 `.sav.bak`，主档损坏时自动恢复 |
+| **自动备份** | 正常写入前把旧主档备份为 `.sav.bak`，读取失败的主档跳过本次备份轮换 |
 
 > **防作弊说明**：默认主密钥绑定设备 ID，不同设备的存档互不通用。
 > HMAC 让本地篡改无法在不知 MAC Key 的情况下重算出合法完整性码，抬高了改档门槛；
@@ -200,7 +225,7 @@ public class PlayerData : SaveData
 > ⚠️ **设备密钥失效边界（务必知悉）**：默认主密钥种子 = `SystemInfo.deviceUniqueIdentifier`。
 > 该值在部分场景会**变化**——Android 应用重装或隐私重置、iOS 同厂商 App 全部卸载后重装等。
 > 一旦设备标识改变，旧存档与用同一设备密钥加密的 `EncryptedPrefs` 将**全部无法解密**，
-> 读档 fallback 到默认值，表现为"本地进度丢失"。这是设备绑定密钥的固有代价，非缺陷。
+> 若主档与备份均因密钥变化而校验失败，`LoadWithStatusAsync<T>` 返回 `InvalidData`。留存原件无法代替原密钥。
 > **重要进度必须托底到云存档**（见「跨设备 / 上云存档」注入服务端下发密钥），
 > 不能只依赖本地存档。派生用的是单遍 `SHA-256`（对高熵设备种子够用）；若改注入**低熵/口令**
 > 类密钥来源，务必换成 PBKDF2/Argon2 + 每档随机 salt，不要沿用当前单遍派生。
@@ -222,16 +247,12 @@ SaveManager.Instance.SetSaveKeyProvider(new AccountSaveKeyProvider(serverIssuedK
 
 ```
 Application.persistentDataPath/saves/
-  u_10001/                      ← 账号 10001 的目录
-    PlayerData_0.sav            ← 主存档（AES 加密 JSON）
-    PlayerData_0.sav.bak        ← 自动备份
-    ActivityData_0.sav
-    ActivityData_0.sav.bak
-  u_20002/                      ← 账号 20002 的目录（完全隔离）
-    PlayerData_0.sav
-    ...
-  guest/                        ← 未登录时的目录
-    PlayerData_0.sav
+  u_<规约后的账号标识>/
+    <类型名>_<类型全名短哈希>_<槽位>.sav                   ← 主档
+    <类型名>_<类型全名短哈希>_<槽位>.sav.bak               ← 备份
+    <类型名>_<类型全名短哈希>_<槽位>.sav.unreadable-1      ← 主档留存
+    <类型名>_<类型全名短哈希>_<槽位>.sav.bak.unreadable-1  ← 备份留存
+  u_guest/                                                ← 访客目录
 ```
 
 各平台路径：
@@ -287,6 +308,7 @@ static void ClearPrefs() => SaveManager.Instance.DeleteAllPrefs();
 Packages/com.frameworkbase.core/Save/
   AesHelper.cs        ← AES-128-CBC 加解密（内部使用）
   SaveData.cs         ← 存档基类，重写 OnMigrate 处理版本迁移
+  SaveLoadResult.cs   ← 只读结果与读档状态
   SaveManager.cs      ← 核心管理器，Save/Load/PlayerPrefs 统一入口
   PlayerSettings.cs   ← PlayerPrefs Key 常量表
 ```
