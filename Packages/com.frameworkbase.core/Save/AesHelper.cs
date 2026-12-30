@@ -57,7 +57,7 @@ namespace Framework.Save
         private static readonly object _keyLock = new object();
 
         /// <summary>某个用途域下派生出的一对子密钥。两者一次性整体发布，读侧不会看到半初始化状态。</summary>
-        private sealed class DerivedKeys
+        internal sealed class DerivedKeys
         {
             /// <summary>AES 加解密 Key（16 字节）。</summary>
             public byte[] Enc;
@@ -99,19 +99,14 @@ namespace Framework.Save
         }
 
         /// <summary>
-        /// 在当前线程派生并缓存指定用途域的子密钥。主密钥来源可能只允许主线程访问（默认的设备标识即如此），
-        /// 要在后台线程解密的调用方须先在主线程调用一次。
-        /// </summary>
-        /// <param name="purpose">用途域标签，取自 <see cref="Purpose"/>。</param>
-        internal static void PrepareKeys(string purpose) => GetKeys(purpose);
-
-        /// <summary>
         /// 取指定用途域的子密钥，未派生时在锁内派生并缓存。
         /// 派生输入含用途标签，因此存档域与凭证域即使同种子同 Salt 也得到互不相关的密钥。
+        /// 主密钥来源可能只允许主线程访问（默认的设备标识即如此）：要在后台线程解密或验签时，
+        /// 先在主线程取到密钥，再交给接收密钥的重载。
         /// </summary>
         /// <param name="purpose">用途域标签，取自 <see cref="Purpose"/>。</param>
         /// <returns>该用途域的加密与 MAC 子密钥。</returns>
-        private static DerivedKeys GetKeys(string purpose)
+        internal static DerivedKeys GetKeys(string purpose)
         {
             lock (_keyLock)
             {
@@ -174,11 +169,17 @@ namespace Framework.Save
         /// <param name="ivAndCipher">IV 前置的密文字节。</param>
         /// <returns>解密后的明文。</returns>
         public static string Decrypt(string purpose, byte[] ivAndCipher)
+            => Decrypt(GetKeys(purpose), ivAndCipher);
+
+        /// <summary>用已取得的密钥解密，不访问主密钥来源，可在后台线程调用。</summary>
+        /// <param name="keys">由 <see cref="GetKeys"/> 取得的子密钥。</param>
+        /// <param name="ivAndCipher">IV 前置的密文字节。</param>
+        /// <returns>解密后的明文。</returns>
+        internal static string Decrypt(DerivedKeys keys, byte[] ivAndCipher)
         {
             if (ivAndCipher == null || ivAndCipher.Length <= IvBytes)
                 throw new CryptographicException("Cipher data too short");
 
-            DerivedKeys keys = GetKeys(purpose);
             var iv     = new byte[IvBytes];
             var cipher = new byte[ivAndCipher.Length - IvBytes];
             Array.Copy(ivAndCipher, 0, iv, 0, IvBytes);
@@ -207,8 +208,10 @@ namespace Framework.Save
         /// <param name="data">待计算完整性码的字节。</param>
         /// <returns>小写十六进制的 HMAC-SHA256。</returns>
         public static string HmacSha256Hex(string purpose, byte[] data)
+            => HmacSha256Hex(GetKeys(purpose), data);
+
+        private static string HmacSha256Hex(DerivedKeys keys, byte[] data)
         {
-            DerivedKeys keys = GetKeys(purpose);
             using (var hmac = new HMACSHA256(keys.Mac))
             {
                 return ToHex(hmac.ComputeHash(data));
@@ -224,7 +227,15 @@ namespace Framework.Save
         /// <param name="expectedHex">文件中记录的完整性码。</param>
         /// <returns>匹配返回 true。</returns>
         public static bool VerifyHmac(string purpose, byte[] data, string expectedHex)
-            => FixedTimeEquals(HmacSha256Hex(purpose, data), expectedHex);
+            => VerifyHmac(GetKeys(purpose), data, expectedHex);
+
+        /// <summary>用已取得的密钥常数时间校验 HMAC，不访问主密钥来源，可在后台线程调用。</summary>
+        /// <param name="keys">由 <see cref="GetKeys"/> 取得的子密钥。</param>
+        /// <param name="data">待校验字节。</param>
+        /// <param name="expectedHex">文件中记录的完整性码。</param>
+        /// <returns>匹配返回 true。</returns>
+        internal static bool VerifyHmac(DerivedKeys keys, byte[] data, string expectedHex)
+            => FixedTimeEquals(HmacSha256Hex(keys, data), expectedHex);
 
         /// <summary>
         /// 对字节数组计算裸 SHA-256 并返回小写十六进制字符串。

@@ -458,16 +458,16 @@ namespace Framework.Save
             var backupPath = BackupPath<T>(slot);
             var userId     = _currentUserId;
 
-            // 解密在线程池进行，密钥须在此之前派生好：设备标识只能在主线程读取，
-            // 留到线程池里首次派生会抛异常，被当成坏档而返回默认值，下一次写档就会盖掉玩家的数据。
-            AesHelper.PrepareKeys(AesHelper.Purpose.Save);
+            // 解密在线程池进行，密钥在此取好再传过去：设备标识只能在主线程读取，
+            // 留到线程池里派生会抛异常，被当成坏档而返回默认值，下一次写档就会盖掉玩家的数据。
+            AesHelper.DerivedKeys keys = AesHelper.GetKeys(AesHelper.Purpose.Save);
 
             // 与同档案的写入互斥，避免读到写入过程中的中间态（删主档到 Move 之间的空窗）
             FileLockEntry fileLock = AcquireFileLock(savePath);
             await fileLock.Semaphore.WaitAsync();
             try
             {
-                return await UniTask.RunOnThreadPool(() => LoadInternal<T>(slot, savePath, backupPath, userId));
+                return await UniTask.RunOnThreadPool(() => LoadInternal<T>(slot, savePath, backupPath, userId, keys));
             }
             finally
             {
@@ -475,7 +475,7 @@ namespace Framework.Save
             }
         }
 
-        private T LoadInternal<T>(int slot, string savePath, string backupPath, string userId)
+        private T LoadInternal<T>(int slot, string savePath, string backupPath, string userId, AesHelper.DerivedKeys keys)
             where T : SaveData, new()
         {
             var paths = new[] { savePath, backupPath };
@@ -490,10 +490,10 @@ namespace Framework.Save
 
                     var encrypted = Convert.FromBase64String(envelope.d);
 
-                    if (!VerifyIntegrity(encrypted, envelope, userId, typeof(T).FullName, slot))
+                    if (!VerifyIntegrity(keys, encrypted, envelope, userId, typeof(T).FullName, slot))
                         throw new InvalidDataException("完整性校验失败 — 文件可能被篡改、损坏或来自其它账号/槽位");
 
-                    var json   = AesHelper.Decrypt(AesHelper.Purpose.Save, encrypted);
+                    var json   = AesHelper.Decrypt(keys, encrypted);
                     var result = JsonSerializers.Shared.FromJson<T>(json);
 
                     // 代码当前版本取自全新实例的字段初始值（不会被上面的反序列化覆盖），
@@ -543,6 +543,7 @@ namespace Framework.Save
         // 认证头里的账号 / 类型 / 槽位取自"当前正在读的这个位置"，而非文件内容：
         // 文件被搬到别的账号或槽位后，重算出的头就与写入时不同，MAC 自然不匹配。
         private static bool VerifyIntegrity(
+            AesHelper.DerivedKeys keys,
             byte[] encrypted,
             SaveEnvelope envelope,
             string userId,
@@ -555,7 +556,7 @@ namespace Framework.Save
                 return false;
             }
             return AesHelper.VerifyHmac(
-                AesHelper.Purpose.Save,
+                keys,
                 BuildMacInput(envelope.m, envelope.v, userId, typeFullName, slot, encrypted),
                 envelope.h);
         }
