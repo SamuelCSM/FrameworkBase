@@ -42,6 +42,23 @@ namespace Framework.Tests
             public string GetMasterSecret() => "save-manager-test-secret";
         }
 
+        /// <summary>只允许在创建它的线程取密钥，与 SystemInfo.deviceUniqueIdentifier 的限制一致。</summary>
+        private sealed class ThreadBoundKeyProvider : ISaveKeyProvider
+        {
+            private readonly int _threadId = Thread.CurrentThread.ManagedThreadId;
+
+            /// <summary>被取过几次密钥；为 0 说明用例走了旧缓存，没有测到首次派生。</summary>
+            public int Calls;
+
+            public string GetMasterSecret()
+            {
+                Interlocked.Increment(ref Calls);
+                return Thread.CurrentThread.ManagedThreadId == _threadId
+                    ? "save-manager-test-secret"
+                    : throw new InvalidOperationException("主密钥只能在主线程读取");
+            }
+        }
+
         /// <summary>与 SaveManager 磁盘信封同字段的测试 DTO，用于按字段篡改后回写。</summary>
         [Serializable]
         private class RawEnvelope
@@ -83,6 +100,21 @@ namespace Framework.Tests
             await SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "勇者", coins = 999 });
             var loaded = await SaveManager.Instance.LoadAsync<ProfileSave>();
 
+            Assert.AreEqual("勇者", loaded.nickname);
+            Assert.AreEqual(999, loaded.coins);
+        });
+
+        [UnityTest]
+        public IEnumerator 冷启动首次读档_主密钥只能在主线程取_仍能读出() => UniTask.ToCoroutine(async () =>
+        {
+            await SaveManager.Instance.SaveAsync(new ProfileSave { nickname = "勇者", coins = 999 });
+
+            // 换密钥来源会清空已派生的密钥，等同于重新启动后还没有读写过存档
+            var provider = new ThreadBoundKeyProvider();
+            SaveManager.Instance.SetSaveKeyProvider(provider);
+            var loaded = await SaveManager.Instance.LoadAsync<ProfileSave>();
+
+            Assert.AreEqual(1, provider.Calls);
             Assert.AreEqual("勇者", loaded.nickname);
             Assert.AreEqual(999, loaded.coins);
         });

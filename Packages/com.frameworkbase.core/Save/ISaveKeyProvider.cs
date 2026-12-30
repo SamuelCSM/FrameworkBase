@@ -20,6 +20,7 @@ namespace Framework.Save
         /// <summary>
         /// 返回派生加解密 / HMAC 密钥所用的主密钥种子。
         /// 要求：在目标作用域内稳定（同账号/同设备多次调用一致），且不易被外部公开推断。
+        /// 由发起读写存档的线程调用，不会在存档的后台 IO 线程上调用。
         /// </summary>
         string GetMasterSecret();
     }
